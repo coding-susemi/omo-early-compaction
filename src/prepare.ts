@@ -33,7 +33,20 @@ import {
   type Usage,
 } from "@earendil-works/pi-ai";
 import { computeEffectiveKeepRecentTokens } from "./policy";
-import { visibleCut, type UnsafeCut } from "./visible-cut";
+import {
+  analyzeSafeCuts,
+  snapToSafeCut,
+  validateWarmCutDetailed,
+  visibleCut,
+  type SnapDirection,
+  type UnsafeCut,
+} from "./safe-cut";
+export { validateWarmCutDetailed, type WarmCutValidation } from "./safe-cut";
+import {
+  MANIFEST_V3_SCHEMA,
+  verifyVerbatimManifestV3,
+  type VerbatimManifestV3,
+} from "./manifest-v3";
 import {
   extractVerbatimManifest,
   isValidPlainManifest,
@@ -70,6 +83,8 @@ export interface PreparedSource {
   previousSummary?: string;
   /** Prior verified manifest (or literals recovered from `previousSummary`) for multi-compaction continuity. */
   previousManifest?: VerbatimManifest;
+  /** Optional inherited v3 manifest promoted from v3Sealed -> v2Sealed -> v1 plain details. */
+  previousManifestV3?: VerbatimManifestV3;
   /** Set when a prior sealed manifest failed integrity verification and fell back to summary text extraction. */
   previousManifestRejected?: boolean;
   /** Number of prior compaction entries seen on the branch (span index for manifest sealing). */
@@ -81,6 +96,12 @@ export interface PreparedSource {
   lastSpanEntryId: string;
   isSplitTurn: boolean;
   keepRecentEff: number;
+  spanEntryIds?: readonly { entryId: string; messageOrdinal: number }[];
+  prefixMessagesToCut?: readonly SessionProjection["messages"][number][];
+  previousSummaryTokens?: number;
+  spanTokens?: number;
+  keptTokens?: number;
+  snapDirection?: SnapDirection;
 }
 
 function assistantUsage(message: SessionMessageEntry["message"]): Usage | undefined {
@@ -168,11 +189,21 @@ function estimateProjectedContextTokens(
  * compaction is excluded: the builtin starts its cut after it and passes its
  * summary separately.
  */
-function buildAnalysisEntries(projection: SessionProjection): SessionEntry[] {
+function buildAnalysisEntries(projection: SessionProjection): {
+  entries: SessionEntry[];
+  projectedOffsets: number[];
+  messageOrdinals: number[];
+} {
   const entries: SessionEntry[] = [];
+  const projectedOffsets: number[] = [];
+  const messageOrdinals: number[] = [];
+  let offset = 0;
   for (const projected of projection.entries) {
     const sourceEntry = projected.sourceEntry;
-    if (sourceEntry.type === "compaction") continue;
+    if (sourceEntry.type === "compaction") {
+      offset += projected.messages.length;
+      continue;
+    }
 
     if (projected.messages.length === 0) {
       entries.push({
@@ -182,14 +213,20 @@ function buildAnalysisEntries(projection: SessionProjection): SessionEntry[] {
         type: "custom",
         customType: "piomo.early-compaction.projected-empty",
       });
+      projectedOffsets.push(offset);
+      messageOrdinals.push(0);
       continue;
     }
 
-    for (const message of projected.messages) {
+    for (let j = 0; j < projected.messages.length; j++) {
+      const message = projected.messages[j];
       entries.push({ ...sourceEntry, type: "message", message } as SessionEntry);
+      projectedOffsets.push(offset + j);
+      messageOrdinals.push(j);
     }
+    offset += projected.messages.length;
   }
-  return entries;
+  return { entries, projectedOffsets, messageOrdinals };
 }
 
 function isSpanMessageEntry(entry: SessionEntry): entry is SessionMessageEntry {
@@ -198,11 +235,8 @@ function isSpanMessageEntry(entry: SessionEntry): entry is SessionMessageEntry {
 
 /** Never shift an already generated summary's boundary. Its source is sealed. */
 export function validateWarmCut(branch: readonly SessionEntry[], id: string): UnsafeCut | undefined {
-  const entries = buildAnalysisEntries(buildSessionProjection([...branch]));
-  const start = entries.findIndex(entry => entry.id === id);
-  const visible = visibleCut(entries, start);
-  if (typeof visible !== "number") return visible;
-  return visible === start ? undefined : "missing-visible-message";
+  const result = validateWarmCutDetailed(branch, id);
+  return result.ok ? undefined : result.transient ? "split-tool-pair" : result.reason;
 }
 
 // Public findCutPoint does not account for the original user message that
@@ -252,35 +286,71 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
   );
 
   const projection = buildSessionProjection([...branchEntries]);
-  const analysisEntries = buildAnalysisEntries(projection);
+  const { entries: analysisEntries, projectedOffsets, messageOrdinals } = buildAnalysisEntries(projection);
   if (analysisEntries.length === 0) {
     if (branchEntries.length) input.onUnsafeCut?.("missing-visible-message");
     return null;
   }
 
   const cut = cutWithBrief(analysisEntries, projection, keepRecentEff);
-  const first = visibleCut(analysisEntries, cut.firstKeptEntryIndex);
-  if (typeof first !== "number") {
-    input.onUnsafeCut?.(first);
+  const analysis = analyzeSafeCuts(analysisEntries);
+  const snapped = snapToSafeCut(analysis, cut.firstKeptEntryIndex, {
+    keepRecentEff,
+    contextWindow,
+    isSpanMessage: isSpanMessageEntry,
+    estimateEntryTokens: (entry) => (isSpanMessageEntry(entry) ? estimateTokens(entry.message) : 0),
+  });
+  if (!snapped.ok) {
+    input.onUnsafeCut?.(snapped.reason);
+    return null;
+  }
+  const first = visibleCut(analysisEntries, snapped.index);
+  if (typeof first !== "number" || first !== snapped.index) {
+    input.onUnsafeCut?.(typeof first === "number" ? "missing-visible-message" : first);
     return null;
   }
   const firstKeptEntry = analysisEntries[first];
 
-  const spanEntries = analysisEntries.slice(0, first);
-  const spanEntryMessages = spanEntries.filter(isSpanMessageEntry);
+  const spanEntryIds: { entryId: string; messageOrdinal: number }[] = [];
+  const spanEntryMessages: SessionMessageEntry[] = [];
+  let spanTokens = 0;
+  for (let i = 0; i < first; i++) {
+    const entry = analysisEntries[i];
+    if (!isSpanMessageEntry(entry)) continue;
+    spanEntryMessages.push(entry);
+    spanEntryIds.push({ entryId: entry.id, messageOrdinal: messageOrdinals[i] });
+    spanTokens += estimateTokens(entry.message);
+  }
   const spanMessages = spanEntryMessages.map((entry) => entry.message);
   if (spanMessages.length === 0) return null;
 
-  const previousCompaction = projection.entries.find(
+  let keptTokens = 0;
+  for (let i = first; i < analysisEntries.length; i++) {
+    const entry = analysisEntries[i];
+    if (isSpanMessageEntry(entry)) keptTokens += estimateTokens(entry.message);
+  }
+  const firstKeptProjectedMessageIndex = projectedOffsets[first] ?? projection.messages.length;
+  const prefixMessagesToCut = projection.messages.slice(0, firstKeptProjectedMessageIndex);
+
+  const previousCompactionEntry = projection.entries.find(
     (entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
-  )?.sourceEntry;
+  );
+  const previousCompaction = previousCompactionEntry?.sourceEntry;
   const previousSummary =
     previousCompaction?.type === "compaction" ? previousCompaction.summary : undefined;
+  let previousSummaryTokens = 0;
+  if (previousCompactionEntry) {
+    for (const msg of previousCompactionEntry.messages) {
+      if (msg.role === "compactionSummary") previousSummaryTokens += estimateTokens(msg);
+    }
+  }
 
   let previousManifest: VerbatimManifest | undefined;
+  let previousManifestV3: VerbatimManifestV3 | undefined;
   let previousManifestRejected = false;
   if (previousCompaction?.type === "compaction") {
     const details = (previousCompaction as { details?: Record<string, unknown> }).details;
+    const sealedV3 = details && typeof details === "object" ? details.verbatimManifestV3Sealed : undefined;
     const sealed = details && typeof details === "object" ? details.verbatimManifestSealed : undefined;
     const plain = details && typeof details === "object" ? details.verbatimManifest : undefined;
     if (sealed !== undefined) {
@@ -292,6 +362,24 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
       }
     } else if (isValidPlainManifest(plain)) {
       previousManifest = plain;
+    }
+    if (sealedV3 !== undefined) {
+      const checkedV3 = verifyVerbatimManifestV3(sealedV3);
+      if (checkedV3.ok) previousManifestV3 = checkedV3.manifest;
+    }
+    if (!previousManifestV3 && previousManifest) {
+      previousManifestV3 = {
+        schema: MANIFEST_V3_SCHEMA,
+        constraints: [],
+        modifiedFiles: [],
+        failedCommands: [],
+        sha256Digests: previousManifest.sha256Digests,
+        pinnedIdentifiers: [],
+        verifiedChecks: [],
+        readOnlyFiles: [],
+        windowsPaths: previousManifest.windowsPaths,
+        koreanSentences: previousManifest.koreanSentences,
+      };
     }
     if (previousSummary) {
       const fromSummary = extractVerbatimManifest([{ summary: previousSummary }] as readonly RawMessage[]);
@@ -306,6 +394,7 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
   return {
     previousSummary,
     ...(previousManifest ? { previousManifest } : {}),
+    ...(previousManifestV3 ? { previousManifestV3 } : {}),
     ...(previousManifestRejected ? { previousManifestRejected } : {}),
     compactionSpanIndex,
     spanMessages,
@@ -313,10 +402,15 @@ export function prepareSource(input: PrepareSourceInput): PreparedSource | null 
     tokensBefore: estimateProjectedContextTokens(projection, branchEntries),
     firstSpanEntryId: spanEntryMessages[0].id,
     lastSpanEntryId: spanEntryMessages[spanEntryMessages.length - 1].id,
-    // The public helper checks turn start after walking back over metadata.
-    // The projected cut uses the first visible message after that gap.
-    isSplitTurn: cut.isSplitTurn && isSpanMessageEntry(firstKeptEntry) && firstKeptEntry.message.role === "assistant",
+    // Recompute split-turn status against snapped.index (never stale cut.isSplitTurn).
+    isSplitTurn: isSpanMessageEntry(firstKeptEntry) && firstKeptEntry.message.role === "assistant",
     keepRecentEff,
+    spanEntryIds,
+    prefixMessagesToCut,
+    previousSummaryTokens,
+    spanTokens,
+    keptTokens,
+    snapDirection: snapped.direction,
   };
 }
 

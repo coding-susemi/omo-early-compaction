@@ -1,5 +1,6 @@
 import { estimateTokens } from "@code-yeongyu/senpi";
 import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
+import { partitionSpanMessages } from "./chunk-plan";
 import { NOTES_SECTION_TITLES } from "./constants";
 import type { JobKind } from "./policy";
 import type { PreparedSource } from "./prepare";
@@ -29,9 +30,17 @@ function lowestSupportedEffort(
   return undefined;
 }
 
+export type ReasoningSuppressionMode = "out-of-band" | "in-band";
+
+export interface ResolveReasoningSuppressionOptions {
+  readonly mode?: ReasoningSuppressionMode | undefined;
+}
+
 export function resolveReasoningSuppressionOptions(
   model: Model<Api>,
+  options: ResolveReasoningSuppressionOptions = {},
 ): ReasoningSuppressionOptions {
+  if (options.mode === "in-band") return {};
   if (!model.reasoning) return {};
 
   const meta = model as unknown as ModelReasoningMeta;
@@ -94,8 +103,32 @@ function thinkingBlockTokens(response: AssistantMessage): number {
 
 function reportedReasoningTokens(usage: Usage | undefined): number {
   if (!usage) return 0;
-  const value = (usage as Usage & { reasoning?: number }).reasoning;
+  const value = usage.reasoning;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function extractEffectiveReasoningTokens(response: AssistantMessage): number {
+  const reportedReasoning = reportedReasoningTokens(response.usage);
+  const blockReasoning = thinkingBlockTokens(response);
+  return Math.max(reportedReasoning, blockReasoning);
+}
+
+export type ReasoningExhaustedResult =
+  | { readonly exhausted: true; readonly reasoningTokens: number }
+  | { readonly exhausted: false; readonly reasoningTokens: number };
+
+export function isReasoningExhaustedEmpty(
+  response: AssistantMessage,
+  rawText: string,
+): ReasoningExhaustedResult {
+  const reasoningTokens = extractEffectiveReasoningTokens(response);
+  if (response.stopReason === "aborted" || response.stopReason === "error") {
+    return { exhausted: false, reasoningTokens };
+  }
+  if (rawText.trim() === "" && reasoningTokens > 0) {
+    return { exhausted: true, reasoningTokens };
+  }
+  return { exhausted: false, reasoningTokens };
 }
 
 function hasUnclosedCodeFence(text: string): boolean {
@@ -140,7 +173,7 @@ export function isSummaryStructurallyComplete(rawText: string, kind: JobKind): b
     if (inner === "") return false;
   }
 
-  if (kind === "notes") {
+  if (kind === "notes" || kind === "cliff-leaf") {
     for (const title of NOTES_SECTION_TITLES) {
       const headingRe = new RegExp(`^##\\s+${escapeRegExp(title)}\\b`, "im");
       if (!headingRe.test(trimmed)) return false;
@@ -183,8 +216,7 @@ export function isResponseTruncated(input: {
   if (totalOutputTokens < threshold) return false;
 
   const reportedReasoning = reportedReasoningTokens(usage);
-  const blockReasoning = thinkingBlockTokens(response);
-  const effectiveReasoning = Math.max(reportedReasoning, blockReasoning);
+  const effectiveReasoning = extractEffectiveReasoningTokens(response);
 
   if (effectiveReasoning <= 0) return true;
 
@@ -199,51 +231,10 @@ export function isResponseTruncated(input: {
 
 type SpanMessages = PreparedSource["spanMessages"];
 
-function isToolResultMessage(message: unknown): boolean {
-  return (
-    typeof message === "object" &&
-    message !== null &&
-    "role" in message &&
-    (message as { role?: unknown }).role === "toolResult"
-  );
-}
-
 export function splitSpanMessages(
   spanMessages: SpanMessages,
 ): readonly [SpanMessages, SpanMessages] | null {
-  const count = spanMessages.length;
-  if (count < 2) return null;
-
-  const weights = spanMessages.map((msg) => Math.max(1, estimateTokens(msg)));
-  let total = 0;
-  for (const w of weights) total += w;
-  const half = total / 2;
-
-  const cumulative: number[] = new Array(count);
-  let running = 0;
-  for (let i = 0; i < count; i++) {
-    running += weights[i]!;
-    cumulative[i] = running;
-  }
-
-  let bestSafeIndex = -1;
-  let bestSafeDelta = Number.POSITIVE_INFINITY;
-  let bestAnyIndex = 1;
-  let bestAnyDelta = Number.POSITIVE_INFINITY;
-
-  for (let split = 1; split < count; split++) {
-    const leftTokens = cumulative[split - 1]!;
-    const delta = Math.abs(leftTokens - half);
-    if (delta < bestAnyDelta) {
-      bestAnyDelta = delta;
-      bestAnyIndex = split;
-    }
-    if (!isToolResultMessage(spanMessages[split]) && delta < bestSafeDelta) {
-      bestSafeDelta = delta;
-      bestSafeIndex = split;
-    }
-  }
-
-  const splitAt = bestSafeIndex !== -1 ? bestSafeIndex : bestAnyIndex;
-  return [spanMessages.slice(0, splitAt), spanMessages.slice(splitAt)];
+  const parts = partitionSpanMessages(spanMessages, 2);
+  if (!parts || parts.length < 2) return null;
+  return [parts[0]!, parts[1]!];
 }

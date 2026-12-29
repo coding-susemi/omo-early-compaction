@@ -176,26 +176,125 @@ function expectParity(branch: Branch, options: CaseOptions, visibleBoundary?: Se
 }
 
 describe("prepareSource", () => {
-  test("checkpoint-only and orphaned tool suffixes return diagnostics instead of a warm cut", () => {
-    for (const problem of ["missing-visible-message", "split-tool-pair"] as const) {
-      const branch = new Branch();
-      branch.entries.push({ type: "custom", customType: "compaction.agent-checkpoint",
-        id: "checkpoint", parentId: null, timestamp: TIMESTAMP });
-      if (problem === "split-tool-pair") {
-        branch.user("history".repeat(1_000));
-        branch.assistantToolCall("old call", "split");
-        branch.user("retained".repeat(1_000));
-        branch.toolResult("result", "split");
-      }
-      const reasons: string[] = [];
-      const prepared = prepareSource({
-        branchEntries: branch.entries, contextWindow: 200_000, thresholdRatio: 0.7,
-        settings: { keepRecentTokens: 100, reserveTokens: 16_384 },
-        onUnsafeCut: reason => reasons.push(reason),
-      });
-      expect(prepared).toBeNull();
-      expect(reasons).toEqual([problem]);
+  test("checkpoint-only and unrecoverable split-tool-pair suffixes return diagnostics", () => {
+    const emptyBranch = new Branch();
+    emptyBranch.entries.push({ type: "custom", customType: "compaction.agent-checkpoint",
+      id: "checkpoint", parentId: null, timestamp: TIMESTAMP });
+    const emptyReasons: string[] = [];
+    expect(prepareSource({
+      branchEntries: emptyBranch.entries, contextWindow: 200_000, thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 100, reserveTokens: 16_384 },
+      onUnsafeCut: reason => emptyReasons.push(reason),
+    })).toBeNull();
+    expect(emptyReasons).toEqual(["missing-visible-message"]);
+
+    // Unrecoverable: toolCall at index 0 with no prior span.
+    const noPriorBranch = new Branch();
+    noPriorBranch.assistantToolCall("call-0", "orphan-start");
+    noPriorBranch.user("retained".repeat(1_000));
+    noPriorBranch.toolResult("result", "orphan-start");
+    const noPriorReasons: string[] = [];
+    expect(prepareSource({
+      branchEntries: noPriorBranch.entries, contextWindow: 200_000, thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 100, reserveTokens: 16_384 },
+      onUnsafeCut: reason => noPriorReasons.push(reason),
+    })).toBeNull();
+    expect(noPriorReasons).toEqual(["split-tool-pair"]);
+
+    // Unrecoverable: unclosed trailing toolCall with no matching toolResult.
+    const unclosedBranch = new Branch();
+    unclosedBranch.user("history".repeat(1_000));
+    unclosedBranch.assistant("ack".repeat(500));
+    unclosedBranch.user("latest".repeat(500));
+    unclosedBranch.assistantToolCall("hanging", "unclosed-tail");
+    const unclosedReasons: string[] = [];
+    expect(prepareSource({
+      branchEntries: unclosedBranch.entries, contextWindow: 200_000, thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 100, reserveTokens: 16_384 },
+      onUnsafeCut: reason => unclosedReasons.push(reason),
+    })).toBeNull();
+    expect(unclosedReasons).toEqual(["split-tool-pair"]);
+  });
+
+  test("snaps backward cleanly across an 8-tool parallel turn and populates accounting metadata", () => {
+    const branch = new Branch();
+    branch.user("prior-user".repeat(400));
+    branch.assistant("prior-assistant".repeat(400));
+    branch.user("task-start".repeat(400));
+    const parallelCall = {
+      id: "parallel-8",
+      parentId: branch.entries.at(-1)!.id,
+      timestamp: TIMESTAMP,
+      type: "message",
+      message: {
+        role: "assistant",
+        content: Array.from({ length: 8 }, (_, idx) => ({
+          type: "toolCall",
+          id: `p-${idx}`,
+          name: "read",
+          arguments: { path: `src/f${idx}.ts`, pad: "x".repeat(300) },
+        })),
+        api: "openai-responses",
+        provider: "openai",
+        model: "gpt-4o",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "toolUse",
+        timestamp: 0,
+      },
+    } as unknown as SessionEntry;
+    branch.entries.push(parallelCall);
+    for (let idx = 0; idx < 4; idx++) {
+      branch.toolResult(`result-${idx}-`.repeat(250), `p-${idx}`);
     }
+    // Intervening visible user message causes findCutPoint to land mid-parallel-turn.
+    branch.user("mid-turn-note-".repeat(800));
+    for (let idx = 4; idx < 8; idx++) {
+      branch.toolResult(`result-${idx}-`.repeat(250), `p-${idx}`);
+    }
+
+    const reasons: string[] = [];
+    const prepared = prepareSource({
+      branchEntries: branch.entries,
+      contextWindow: 200_000,
+      thresholdRatio: 0.7,
+      settings: { keepRecentTokens: 2_000, reserveTokens: 16_384 },
+      onUnsafeCut: reason => reasons.push(reason),
+    });
+    expect(reasons).toEqual([]);
+    expect(prepared).not.toBeNull();
+    expect(prepared!.snapDirection).toBe("backward");
+    expect(prepared!.isSplitTurn).toBe(true);
+    expect(prepared!.spanEntryIds?.length).toBe(prepared!.spanMessages.length);
+    expect(prepared!.spanTokens).toBeGreaterThan(0);
+    expect(prepared!.keptTokens).toBeGreaterThan(0);
+    expect(prepared!.previousSummaryTokens).toBe(0);
+    expect(prepared!.prefixMessagesToCut?.length).toBeGreaterThanOrEqual(prepared!.spanMessages.length);
+    expect(prepared!.firstKeptEntryId).toBe(parallelCall.id);
+  });
+
+  test("rotation.inFlightTools exposes only local tools without child tasks", async () => {
+    const { createRotation } = await import("../src/rotation");
+    const handlers = new Map<string, (data: unknown) => void>();
+    const pi = {
+      sessionKind: "interactive",
+      events: {
+        on(name: string, fn: (data: unknown) => void) {
+          handlers.set(name, fn);
+          return () => handlers.delete(name);
+        },
+        emit() {},
+      },
+    } as unknown as Parameters<typeof createRotation>[0];
+    const rotation = createRotation(pi, () => 0);
+    handlers.get("wake_source_state")?.({ kind: "children", source: "child-1", activeCount: 1 });
+    expect(rotation.busy()).toBe(true);
+    expect(rotation.inFlightTools.size).toBe(0);
+    rotation.tools.add("tool-call-1");
+    expect(rotation.inFlightTools.size).toBe(1);
+    expect(rotation.inFlightTools.has("tool-call-1")).toBe(true);
+    expect(rotation.inFlightTools.has("child-1")).toBe(false);
+    rotation.reset();
+    expect(rotation.inFlightTools.size).toBe(0);
   });
 
   test("keeps a trailing tool result with the preceding tool call", () => {
@@ -389,6 +488,7 @@ describe("prepareSource", () => {
     });
     expect(tamperedPrepared?.previousManifestRejected).toBe(true);
     expect(tamperedPrepared?.previousManifest?.windowsPaths ?? []).not.toContain("C:\\prior\\keep.ts");
+    expect(validPrepared?.previousManifestV3?.windowsPaths).toContain("C:\\prior\\keep.ts");
   });
 });
 

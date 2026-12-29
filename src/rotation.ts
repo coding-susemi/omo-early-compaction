@@ -80,6 +80,7 @@ export function createRotation(pi: ExtensionAPI, now: () => number, root?: strin
   }
   return {
     busy,
+    inFlightTools: tools as ReadonlySet<string>,
     observe,
     tools,
     reset() {

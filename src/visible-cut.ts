@@ -2,6 +2,13 @@ import type { SessionEntry } from "@code-yeongyu/senpi";
 
 export type UnsafeCut = "missing-visible-message" | "split-tool-pair";
 
+export function isVisibleAnchor(entry: SessionEntry): boolean {
+  return (
+    entry.type === "message" &&
+    (entry.message.role === "assistant" || entry.message.role === "user")
+  );
+}
+
 /** Walk the projected suffix, not just adjacent raw entries: parallel calls
  * can have intervening messages or metadata before their matching results. */
 export function visibleCut(entries: readonly SessionEntry[], start: number): number | UnsafeCut {
@@ -14,7 +21,7 @@ export function visibleCut(entries: readonly SessionEntry[], start: number): num
     const message = entry.message;
     if (message.role === "toolResult") {
       if (!pending.delete(message.toolCallId)) return "split-tool-pair";
-    } else if (message.role === "assistant" || message.role === "user") {
+    } else if (isVisibleAnchor(entry)) {
       if (first < 0) first = i;
       if (message.role !== "assistant") continue;
       for (const block of message.content) {
