@@ -20,7 +20,12 @@ import type {
   SessionManager,
 } from "@code-yeongyu/senpi";
 import { Type } from "@earendil-works/pi-ai";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createArchiveTools } from "./archive-tools";
+import { planLiveContextEdits, type ProjectedEntryLike } from "./observation";
+import { OFFLOAD_DIR_NAME, OffloadStore } from "./offload-store";
 import { CACHE_WARM_PING_EVENT, createCacheStateTracker } from "./cache-state";
+import { parseV2FeatureConfig, type V2FeatureConfig } from "./feature-config";
 import { createRealSessionGate, type GateResult } from "./gate";
 import { createRotation } from "./rotation";
 import {
@@ -63,6 +68,9 @@ export interface ExtensionConfig {
   manifestMaxChars?: number;
   policy: PolicyConfig;
   allowRpcInteractive: boolean;
+  /** Optional schema-1 v2 feature flags; omitted when absent in config.json. */
+  v2?: V2FeatureConfig;
+  v2Issues?: string[];
   /** Set when a config file existed but could not be used in full. */
   configIssue?: "unreadable" | "invalid" | undefined;
 }
@@ -93,6 +101,9 @@ export interface EarlyCompactionHandle {
 interface CurrentSession {
   controller: JobController;
   sessionManager: SessionManager;
+  config: ExtensionConfig;
+  cache: Pick<JobCache, "state">;
+  gateActive: boolean;
   activated: boolean;
   cacheWarmUnsubscribe: (() => void) | undefined;
 }
@@ -120,13 +131,13 @@ export function resolveExtensionConfig(value: unknown): ExtensionConfig {
 
   let configIssue: ExtensionConfig["configIssue"];
   let mode: CompactionMode = "notes";
-  if (value.mode === "rewrite" || value.mode === "notes+manifest" || value.mode === "notes") {
+  if (value.mode === "rewrite" || value.mode === "notes+manifest" || value.mode === "notes" || value.mode === "cliff") {
     mode = value.mode;
   } else if (value.mode !== undefined) {
     configIssue = "invalid";
   }
 
-  let manifest = mode === "notes+manifest";
+  let manifest = mode === "notes+manifest" || mode === "cliff";
   if (typeof value.manifest === "boolean") {
     manifest = value.manifest;
   } else if (value.manifest !== undefined) {
@@ -151,12 +162,22 @@ export function resolveExtensionConfig(value: unknown): ExtensionConfig {
     policy = defaults.policy;
     configIssue = "invalid";
   }
+  let v2: V2FeatureConfig | undefined;
+  let v2Issues: string[] | undefined;
+  if (value.v2 !== undefined) {
+    const parsedV2 = parseV2FeatureConfig(value);
+    v2 = parsedV2.config;
+    if (parsedV2.v2Issues.length > 0) v2Issues = parsedV2.v2Issues;
+    if (parsedV2.configIssue !== undefined) configIssue = "invalid";
+  }
   return {
     mode,
     manifest,
     ...(manifestMaxChars !== undefined ? { manifestMaxChars } : {}),
     policy,
     allowRpcInteractive: value.allowRpcInteractive === true,
+    ...(v2 !== undefined ? { v2 } : {}),
+    ...(v2Issues !== undefined ? { v2Issues } : {}),
     configIssue,
   };
 }
@@ -224,6 +245,53 @@ export function createEarlyCompactionExtension(
 
   const jobContext = (ctx: ExtensionContext): JobContext => ctx;
 
+  function summarizeV2Flags(config: ExtensionConfig): string | undefined {
+    const v2 = config.v2;
+    if (!v2) return undefined;
+    return [
+      `obs=${v2.observation.mode}`,
+      `manifest=v${v2.manifestVersion}`,
+      `conv=${v2.convergence.enabled ? "on" : "off"}`,
+      `traj=${v2.trajectory}`,
+      `arch=${v2.archive.enabled ? "on" : "off"}`,
+      `defer=${v2.cacheScheduling.deferBoundaryWhileWarm ? "on" : "off"}`,
+      `inBand=${v2.cacheScheduling.inBandSummary ? "on" : "off"}`,
+    ].join(" ");
+  }
+
+  function countSessionOffloadBlobs(agentDir: string | undefined, sessionId: string | undefined): number | undefined {
+    if (!agentDir || !sessionId) return undefined;
+    try {
+      const store = new OffloadStore({ agentDir, sessionId });
+      if (!existsSync(store.blobsDir)) return 0;
+      return readdirSync(store.blobsDir).filter((n) => n.endsWith(".txt")).length;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function gcSiblingOffloadDirs(agentDir: string | undefined, activeSessionId: string | undefined, retentionDays: number): void {
+    if (!agentDir || !activeSessionId) return;
+    try {
+      const activeStore = new OffloadStore({ agentDir, sessionId: activeSessionId });
+      const root = join(agentDir, "early-compaction", OFFLOAD_DIR_NAME);
+      if (!existsSync(root)) return;
+      const cutoffMs = now() - Math.max(1, retentionDays) * 86_400_000;
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === activeStore.sessionHash) continue;
+        const dirPath = join(root, entry.name);
+        try {
+          const st = statSync(dirPath);
+          if (st.mtimeMs < cutoffMs) rmSync(dirPath, { recursive: true, force: true });
+        } catch {
+          // Best-effort sibling cleanup.
+        }
+      }
+    } catch {
+      // Never fail session_start over GC.
+    }
+  }
+
   function disposeCurrent(): void {
     const prior = current;
     current = undefined;
@@ -275,6 +343,12 @@ export function createEarlyCompactionExtension(
       hasUI: ctx.hasUI,
       gate,
       mode: config.mode,
+      ...(config.v2
+        ? {
+            v2Summary: summarizeV2Flags(config),
+            offloadCount: countSessionOffloadBlobs(ctx.agentDir, ctx.sessionManager.getSessionId()),
+          }
+        : {}),
       registerCommand: (name, command) => {
         try {
           pi.registerCommand(name, {
@@ -364,6 +438,7 @@ export function createEarlyCompactionExtension(
 
       controller = new JobController({
         busy: rotation.busy,
+        inFlightTools: () => rotation.inFlightTools,
         gate: effectiveGate,
         config: {
           mode: config.mode,
@@ -372,6 +447,7 @@ export function createEarlyCompactionExtension(
             ? { manifestMaxChars: config.manifestMaxChars }
             : {}),
           policy: config.policy,
+          ...(config.v2 !== undefined ? { v2: config.v2 } : {}),
         },
         metrics,
         surface,
@@ -397,9 +473,19 @@ export function createEarlyCompactionExtension(
       current = {
         controller,
         sessionManager,
+        config,
+        cache,
+        gateActive: effectiveGate.state === "active",
         activated,
         cacheWarmUnsubscribe,
       };
+      if (config.v2 && (config.v2.archive.enabled || config.v2.observation.mode !== "off")) {
+        gcSiblingOffloadDirs(
+          ctx.agentDir,
+          sessionManager.getSessionId(),
+          config.v2.archive.retentionDays,
+        );
+      }
     } catch {
       try {
         controller?.sessionShutdown();
@@ -418,6 +504,22 @@ export function createEarlyCompactionExtension(
   }
 
   // -------------------------------------------------------------------------
+  // Lazy read-only archive retrieval tools (ec_grep, ec_expand).
+  // -------------------------------------------------------------------------
+  if (typeof pi.registerTool === "function") {
+    const archiveTools = createArchiveTools({
+      isEnabled: () => {
+        if (!current || !current.gateActive) return false;
+        const v2 = (options.config ?? current.config).v2;
+        return Boolean(v2 && (v2.archive.enabled || v2.observation.mode !== "off"));
+      },
+    });
+    for (const tool of archiveTools) {
+      pi.registerTool(tool as unknown as Parameters<typeof pi.registerTool>[0]);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Event wiring. Every handler delegates; none awaits generation.
   // -------------------------------------------------------------------------
 
@@ -427,11 +529,66 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("tool_execution_start", event => { rotation.tools.add(event.toolCallId); });
-  pi.on("tool_execution_end", event => { rotation.tools.delete(event.toolCallId); });
+  pi.on("tool_execution_end", (event, ctx) => {
+    rotation.tools.delete(event.toolCallId);
+    if (rotation.tools.size === 0) current?.controller.onToolsDrained(jobContext(ctx));
+  });
 
-  pi.on("turn_end", (_event, ctx) => {
+  pi.on("turn_end", (event, ctx) => {
     if (current && process.env.PIOMO_EARLY_COMPACTION !== "0") rotation.observe(ctx);
+    if (
+      current &&
+      current.gateActive &&
+      current.config.v2?.observation.mode === "hybrid" &&
+      current.controller.getPhase() === "EMPTY" &&
+      rotation.tools.size === 0 &&
+      ctx.agentDir
+    ) {
+      const evCtx = (event as { context?: { contextEntries?: readonly ProjectedEntryLike[] } })?.context;
+      const projectionEntries = evCtx?.contextEntries;
+      const usage = ctx.getContextUsage?.();
+      if (Array.isArray(projectionEntries) && projectionEntries.length > 0 && usage && usage.tokens !== null && usage.contextWindow > 0) {
+        try {
+          const store = new OffloadStore({
+            agentDir: ctx.agentDir,
+            sessionId: ctx.sessionManager.getSessionId(),
+            maxBlobBytes: current.config.v2.archive.maxBlobBytes,
+            maxSessionBytes: current.config.v2.archive.maxSessionBytes,
+            maxBlobs: current.config.v2.archive.maxBlobs,
+            retentionDays: current.config.v2.archive.retentionDays,
+          });
+          const cacheState = current.cache.state(ctx.model, {
+            keepAliveEnabled: ctx.getPromptCacheKeepAliveSettings?.()?.enabled === true,
+          });
+          const drafts = planLiveContextEdits({
+            projectionEntries,
+            cacheState,
+            usageTokens: usage.tokens,
+            contextWindow: usage.contextWindow,
+            minChars: current.config.v2.observation.minChars,
+            keepRecentTurns: current.config.v2.observation.recentTurns,
+            keepRecentMinTokens: current.config.v2.observation.recentMinTokens,
+            stageAMaskRatio: current.config.v2.observation.stageAMaskRatio,
+            batchMinSavingsTokens: current.config.v2.observation.batchMinSavingsTokens,
+            offload: (raw, meta) => store.write("obs", raw, meta),
+          });
+          if (drafts.length > 0) {
+            // Skip controller.turnEnd on this turn to avoid immediate context-edit self-discard.
+            return {
+              entries: drafts.map((d) => ({
+                type: d.type,
+                targetId: d.targetId,
+                replacement: { content: [...d.replacement.content] },
+              })),
+            };
+          }
+        } catch {
+          // Best-effort live masking; fall through to normal turnEnd.
+        }
+      }
+    }
     current?.controller.turnEnd(jobContext(ctx));
+    return undefined;
   });
 
   pi.on("agent_end", (event, ctx) => {
@@ -439,6 +596,16 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("agent_settled", (_event, ctx) => {
+    if (ctx.isIdle() && rotation.tools.size > 0) {
+      const branch = ctx.sessionManager.getBranch();
+      if (Array.isArray(branch)) {
+        for (const entry of branch) {
+          if (entry.type === "message" && entry.message.role === "toolResult") {
+            rotation.tools.delete(entry.message.toolCallId);
+          }
+        }
+      }
+    }
     if (current && process.env.PIOMO_EARLY_COMPACTION !== "0") rotation.observe(ctx, current.controller.snapshot().phase);
     current?.controller.agentSettled(jobContext(ctx));
   });
@@ -466,6 +633,7 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    rotation.tools.clear();
     current?.controller.sessionTree(jobContext(ctx));
   });
 

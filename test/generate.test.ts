@@ -1244,4 +1244,253 @@ describe("A+M notes+manifest integration", () => {
     expect(bounded.result.summary.slice(manifestIdx).length).toBeLessThanOrEqual(400);
     expect(verifyVerbatimManifest(bounded.result.details?.verbatimManifestSealed).ok).toBe(true);
   });
+
+  test("v2.fastModel resolves before settings.model and reasoning-exhausted aborts on attempt 1", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    const fastModel = makeModel({ provider: "google", id: "gemini-4-neon" });
+    let completeCalls = 0;
+    const { ctx } = makeContext({
+      summarizer: fastModel,
+      complete: async () => {
+        completeCalls += 1;
+        return {
+          ...assistant(""),
+          stopReason: "length",
+          usage: { input: 200, output: 13_107, reasoning: 13_107, cacheRead: 0, cacheWrite: 0, totalTokens: 13_307, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        } as AssistantMessage;
+      },
+    });
+    ctx.getCompactionSettings = () => ({ model: "other/ignored-model", reserveTokens: 16_384 });
+    const origFind = ctx.modelRegistry.find.bind(ctx.modelRegistry);
+    ctx.modelRegistry.find = (provider, modelId) =>
+      provider === "google" && modelId === "gemini-4-neon" ? fastModel : origFind(provider, modelId);
+
+    const out = await generateCompaction({
+      ctx,
+      kind: "notes",
+      source: source(),
+      jobId: "job-p03-re",
+      v2: { ...DEFAULT_V2_CONFIG, fastModel: { provider: "google", modelId: "gemini-4-neon" } },
+    });
+    expect(completeCalls).toBe(1);
+    expect(out.status).toBe("failed");
+    if (out.status !== "failed") return;
+    expect(out.reason).toBe("reasoning-exhausted");
+    expect(out.diagnostics?.compactionModel).toBe("google/gemini-4-neon");
+    expect(out.diagnostics?.attempts).toBe(1);
+    expect(out.diagnostics?.reasoningTokens).toBe(13_107);
+  });
+
+  test("v2.enforcePositiveReduction rejects expanding summaries with no-reduction", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    const { ctx } = makeContext({
+      complete: async () => assistant(`<summary>\n${"expanded detail line\n".repeat(400)}</summary>`),
+    });
+    const out = await generateCompaction({
+      ctx,
+      kind: "notes",
+      source: source({
+        spanMessages: [{ role: "user", content: [{ type: "text", text: "tiny" }], timestamp: 1 }] as unknown as PreparedSource["spanMessages"],
+        spanTokens: 100,
+        previousSummaryTokens: 50,
+        keptTokens: 500,
+        tokensBefore: 650,
+      }),
+      jobId: "job-p03-nr",
+      v2: { ...DEFAULT_V2_CONFIG, enforcePositiveReduction: true },
+    });
+    expect(out.status).toBe("failed");
+    if (out.status !== "failed") return;
+    expect(out.reason).toBe("no-reduction");
+  });
+
+  test("cliff-leaf runs 5 cycles without re-summarizing prior leaves and archives aged leaves", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "ec-cliff-gen-"));
+    try {
+      const seenPrompts: string[] = [];
+      let prevSummary: string | undefined;
+      let prevDetails: Record<string, unknown> | undefined;
+      const { ctx } = makeContext({
+        complete: async (_m, c) => {
+          seenPrompts.push(`${c.systemPrompt ?? ""}\n${JSON.stringify(c.messages)}`);
+          return assistant(`<summary>\n## Summary\nUniqueLeafMarker_${seenPrompts.length} worked on module ${seenPrompts.length}.\n\n## Next Steps\nContinue step ${seenPrompts.length + 1}.\n</summary>`);
+        },
+      });
+      for (let i = 1; i <= 5; i++) {
+        const out = await generateCompaction({
+          ctx,
+          kind: "cliff-leaf",
+          source: source({
+            spanMessages: [{ role: "user", content: [{ type: "text", text: `work item ${i} `.repeat(120) }], timestamp: i }] as unknown as PreparedSource["spanMessages"],
+            previousSummary: prevSummary,
+            compactionSpanIndex: i,
+            firstSpanEntryId: `s${i}`,
+            lastSpanEntryId: `e${i}`,
+            tokensBefore: 20_000,
+          }),
+          jobId: `cliff-${i}`,
+          agentDir: dir,
+          previousCompactionDetails: prevDetails,
+          v2: { ...DEFAULT_V2_CONFIG, archive: { ...DEFAULT_V2_CONFIG.archive, enabled: true }, manifestVersion: 3 },
+        });
+        expect(out.status).toBe("ok");
+        if (out.status !== "ok") return;
+        expect(out.result.details?.cliffGraph?.nodes).toHaveLength(i);
+        if (i >= 2) {
+          expect(seenPrompts[i - 1]).not.toContain(`UniqueLeafMarker_${i - 1}`);
+        }
+        prevSummary = out.result.summary;
+        prevDetails = out.result.details as unknown as Record<string, unknown>;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("convergence rescues source-too-large via L2 map-reduce, converges L3 on truncation, and never masks auth", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    const bigMsgs = Array.from({ length: 8 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: [{ type: "text", text: `chunk-${i} ` + "payload ".repeat(200) }],
+      timestamp: i + 1,
+    })) as unknown as PreparedSource["spanMessages"];
+
+    // 1. Forced truncation across L1+L2 converges cleanly via L3 (<= 6 calls)
+    let truncCalls = 0;
+    const { ctx: truncCtx } = makeContext({
+      complete: async () => {
+        truncCalls += 1;
+        return { ...assistant("cut off ".repeat(300)), stopReason: "length" as const };
+      },
+    });
+    const l3Out = await generateCompaction({
+      ctx: truncCtx,
+      kind: "notes",
+      source: source({ spanMessages: bigMsgs, spanTokens: 12_000, keptTokens: 1_000, tokensBefore: 13_000 }),
+      jobId: "conv-l3",
+      v2: { ...DEFAULT_V2_CONFIG, convergence: { enabled: true, maxLlmCalls: 6, allowLevel3Fallback: true }, manifestVersion: 3 },
+    });
+    expect(l3Out.status).toBe("ok");
+    expect(truncCalls).toBeLessThanOrEqual(6);
+    if (l3Out.status === "ok") {
+      expect(l3Out.diagnostics?.escalationLevel).toBe(3);
+      expect(l3Out.result.details?.earlyCompaction.escalationLevel).toBe(3);
+      expect(l3Out.result.estimatedTokensAfter).toBeLessThan(l3Out.result.tokensBefore);
+    }
+
+    // 2. Auth error passes through immediately WITHOUT Level-3 masking
+    let authCalls = 0;
+    const { ctx: authCtx } = makeContext({
+      complete: async () => {
+        authCalls += 1;
+        return { ...assistant(""), stopReason: "error" as const, errorMessage: "401 Unauthorized" };
+      },
+    });
+    const authOut = await generateCompaction({
+      ctx: authCtx,
+      kind: "notes",
+      source: source({ spanMessages: bigMsgs, spanTokens: 12_000, keptTokens: 1_000, tokensBefore: 13_000 }),
+      jobId: "conv-auth",
+      v2: { ...DEFAULT_V2_CONFIG, convergence: { enabled: true, maxLlmCalls: 6, allowLevel3Fallback: true } },
+    });
+    expect(authOut.status).toBe("failed");
+    expect(authCalls).toBe(1);
+    if (authOut.status === "failed") expect(authOut.reason).toBe("rejected");
+  });
+
+  test("opt-in inBandSummary preserves prefix options without thinkingEnabled:false, skips cliff-leaf, and falls back on toolUse", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    let capturedOpts: Record<string, unknown>[] = [];
+    let prefixCalls = 0;
+    const baseModel = {
+      id: "claude-sonnet-4-5",
+      name: "Claude",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      reasoning: true,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 16_384,
+    };
+    const makeInBandCtx = (completeFn: (...args: any[]) => Promise<any>) => ({
+      model: baseModel as any,
+      getCompactionSettings: () => ({ reserveTokens: 16_384 }),
+      getPromptCachePrefixRequest: async () => {
+        prefixCalls += 1;
+        return {
+          status: "ready" as const,
+          request: {
+            model: baseModel as any,
+            context: { systemPrompt: "SYS_EXACT", tools: [{ name: "read", description: "r", parameters: {} }], messages: [] } as any,
+            options: { cacheRetention: "short" as const, temperature: 0.2 },
+          },
+        };
+      },
+      modelRegistry: {
+        find: () => baseModel as any,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+        complete: async (m: any, c: any, o: any) => {
+          capturedOpts.push(o);
+          return completeFn(m, c, o);
+        },
+      },
+    });
+
+    // Warm Anthropic notes -> uses in-band, preserves options, no thinkingEnabled:false
+    const okOut = await generateCompaction({
+      ctx: makeInBandCtx(async () => assistant("<summary>\nCompact notes.\n</summary>")),
+      kind: "notes",
+      source: source({ spanMessages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] as unknown as PreparedSource["spanMessages"] }),
+      jobId: "ib-ok",
+      cacheState: "warm",
+      v2: { ...DEFAULT_V2_CONFIG, cacheScheduling: { ...DEFAULT_V2_CONFIG.cacheScheduling, inBandSummary: true } },
+    });
+    expect(okOut.status).toBe("ok");
+    expect(prefixCalls).toBe(1);
+    if (okOut.status === "ok") expect(okOut.diagnostics?.inBandUsed).toBe(true);
+    expect(capturedOpts[0]?.thinkingEnabled).toBeUndefined();
+    expect(capturedOpts[0]?.cacheRetention).toBe("short");
+
+    // cliff-leaf skips getPromptCachePrefixRequest entirely
+    prefixCalls = 0;
+    capturedOpts = [];
+    const cliffOut = await generateCompaction({
+      ctx: makeInBandCtx(async () => assistant("<summary>\nLeaf.\n</summary>")),
+      kind: "cliff-leaf",
+      source: source({ spanMessages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] as unknown as PreparedSource["spanMessages"] }),
+      jobId: "ib-cliff",
+      cacheState: "warm",
+      v2: { ...DEFAULT_V2_CONFIG, cacheScheduling: { ...DEFAULT_V2_CONFIG.cacheScheduling, inBandSummary: true } },
+    });
+    expect(cliffOut.status).toBe("ok");
+    expect(prefixCalls).toBe(0);
+    if (cliffOut.status === "ok") expect(cliffOut.diagnostics?.inBandUsed).toBeUndefined();
+
+    // toolUse on in-band falls back once to out-of-band
+    prefixCalls = 0;
+    capturedOpts = [];
+    let n = 0;
+    const fbOut = await generateCompaction({
+      ctx: makeInBandCtx(async () => {
+        n += 1;
+        return n === 1
+          ? { ...assistant(""), stopReason: "toolUse" as const }
+          : assistant("<summary>\nFallback ok.\n</summary>");
+      }),
+      kind: "notes",
+      source: source({ spanMessages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] as unknown as PreparedSource["spanMessages"] }),
+      jobId: "ib-fb",
+      cacheState: "warm",
+      v2: { ...DEFAULT_V2_CONFIG, cacheScheduling: { ...DEFAULT_V2_CONFIG.cacheScheduling, inBandSummary: true } },
+    });
+    expect(fbOut.status).toBe("ok");
+    expect(n).toBe(2);
+    if (fbOut.status === "ok") expect(fbOut.diagnostics?.inBandUsed).toBe(false);
+  });
 });

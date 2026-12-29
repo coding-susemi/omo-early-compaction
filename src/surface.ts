@@ -128,6 +128,8 @@ export interface SurfaceOptions {
   readonly hasUI: boolean;
   readonly gate: GateResult;
   readonly mode: CompactionMode;
+  readonly v2Summary?: string | undefined;
+  readonly offloadCount?: number | undefined;
   /** `pi.registerCommand`; omitted in tests or contexts without commands. */
   readonly registerCommand?: RegisterCommand | undefined;
   /** Injectable clock for the last-apply timestamp. */
@@ -341,15 +343,18 @@ export function createSurface(options: SurfaceOptions): VisibleSurface {
           : `last apply: ${lastApply.route} ` +
             `${thousands(lastApply.tokensBefore)}k -> ` +
             `${thousands(lastApply.estimatedTokensAfter)}k at ${lastApply.at}`;
-      return [
+      const lines = [
         "early-compaction",
         stateLine,
         `mode: ${mode}`,
+        ...(options.v2Summary ? [`v2: ${options.v2Summary}`] : []),
+        ...(options.offloadCount !== undefined ? [`offload blobs: ${options.offloadCount}`] : []),
         `applies this session: cold=${applies.cold} boundary=${applies.boundary} ` +
           `threshold=${applies.threshold} total=${total}`,
         lastApplyLine,
         `dormant: ${dormantReason ?? "none"}`,
-      ].join("\n");
+      ];
+      return lines.join("\n");
     },
 
     handleCommand(ctx: SurfaceCommandContext): void {

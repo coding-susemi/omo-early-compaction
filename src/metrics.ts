@@ -48,6 +48,7 @@ export const GATE_REASONS = [
 export const OVERRIDE_STATES = ["installed", "self-test-failed", "skipped"] as const;
 export const JOB_KINDS = [
   "notes",
+  "cliff-leaf",
   "rewrite",
   "rewrite-first",
   "rewrite-consolidate",
@@ -77,6 +78,8 @@ export const JOB_END_REASONS = [
   "builtin-compact",
   "fingerprint-mismatch",
   "stale",
+  "reasoning-exhausted",
+  "no-reduction",
   "failed",
   "skipped",
 ] as const;
@@ -126,7 +129,11 @@ type NumberRule = {
   readonly kind: "number";
   readonly optional?: true;
 };
-type FieldRule = StringRule | NumberRule;
+type BooleanRule = {
+  readonly kind: "boolean";
+  readonly optional?: true;
+};
+type FieldRule = StringRule | NumberRule | BooleanRule;
 
 /**
  * The allowlist. Object key order is the output field order, which keeps lines
@@ -159,6 +166,11 @@ const EVENT_FIELDS = {
     maxTokens: { kind: "number", optional: true },
     stopReason: { kind: "string", values: JOB_STOP_REASONS, optional: true },
     attempts: { kind: "number", optional: true },
+    reasoningTokens: { kind: "number", optional: true },
+    offloadedCount: { kind: "number", optional: true },
+    maskedInputTokensSaved: { kind: "number", optional: true },
+    escalationLevel: { kind: "number", optional: true },
+    inBandUsed: { kind: "boolean", optional: true },
   },
   apply: {
     jobId: { kind: "string" },
@@ -169,6 +181,7 @@ const EVENT_FIELDS = {
     estimatedTokensAfter: { kind: "number" },
     summaryTokens: { kind: "number" },
     notesBlocks: { kind: "number" },
+    trajectoryPatched: { kind: "boolean", optional: true },
   },
   discard: {
     jobId: { kind: "string" },
@@ -194,7 +207,11 @@ const EVENT_FIELDS = {
 
 export type MetricsEventName = keyof typeof EVENT_FIELDS;
 
-type FieldValue<F> = F extends { readonly kind: "number" } ? number : string;
+type FieldValue<F> = F extends { readonly kind: "number" }
+  ? number
+  : F extends { readonly kind: "boolean" }
+    ? boolean
+    : string;
 
 type RequiredFieldKeys<S> = {
   [K in keyof S]: S[K] extends { readonly optional: true } ? never : K;
@@ -229,6 +246,7 @@ export type MetricsErrorCode =
   | "invalid-enum"
   | "invalid-hash"
   | "invalid-number"
+  | "invalid-boolean"
   | "invalid-field-object"
   | "invalid-clock"
   | "closed";
@@ -370,10 +388,16 @@ function isEventName(event: unknown): event is MetricsEventName {
   return typeof event === "string" && Object.prototype.hasOwnProperty.call(EVENT_FIELDS, event);
 }
 
+function checkBoolean(subject: string, value: unknown): asserts value is boolean {
+  if (typeof value !== "boolean") {
+    throw new MetricsError("invalid-boolean", `${subject} must be a boolean`);
+  }
+}
+
 function validateFields(
   event: MetricsEventName,
   fields: unknown,
-): Record<string, string | number> {
+): Record<string, string | number | boolean> {
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
     throw new MetricsError("invalid-field-object", `${event} fields must be a plain object`);
   }
@@ -390,7 +414,7 @@ function validateFields(
     }
   }
 
-  const validated: Record<string, string | number> = {};
+  const validated: Record<string, string | number | boolean> = {};
   for (const key of allowed) {
     const rule = schema[key];
     const hasKey = Object.prototype.hasOwnProperty.call(input, key);
@@ -402,6 +426,14 @@ function validateFields(
     const subject = `${event}.${key}`;
     if (rule.kind === "number") {
       checkNumber(subject, value);
+      if (subject === "job_end.escalationLevel" && (!Number.isInteger(value) || value < 1 || value > 3)) {
+        throw new MetricsError("invalid-number", `${subject} must be an integer in 1..3`);
+      }
+      validated[key] = value;
+      continue;
+    }
+    if (rule.kind === "boolean") {
+      checkBoolean(subject, value);
       validated[key] = value;
       continue;
     }

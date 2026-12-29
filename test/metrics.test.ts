@@ -617,4 +617,100 @@ describe("metrics: job_end diagnostic fields", () => {
     );
     expect(existsSync(join(dir, "early-compaction"))).toBe(false);
   });
+
+  test("accepts Phase 1 job_end reasons and optional reasoningTokens without emitting undefined keys", () => {
+    const dir = tempDir();
+    const writer = createMetricsWriter({
+      agentDir: dir,
+      sessionHash: hashSessionId("sess-p1"),
+      modelLabel: MODEL_LABEL,
+      now: FIXED_NOW,
+    });
+    writer.write("job_end", {
+      jobId: "j-re",
+      outcome: "failed",
+      reason: "reasoning-exhausted",
+      ms: 420,
+      inputTokens: 0,
+      outputTokens: 0,
+      attempts: 1,
+      reasoningTokens: 13_107,
+    });
+    writer.write("job_end", {
+      jobId: "j-nr",
+      outcome: "failed",
+      reason: "no-reduction",
+      ms: 510,
+      inputTokens: 0,
+      outputTokens: 0,
+    });
+    writer.close();
+    const rows = readLines(metricsPath(dir)).map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(rows[0]).toMatchObject({ reason: "reasoning-exhausted", reasoningTokens: 13_107, attempts: 1 });
+    expect(rows[1]).toMatchObject({ reason: "no-reduction" });
+    expect("reasoningTokens" in rows[1]!).toBe(false);
+  });
+
+  test("validates optional escalationLevel (1..3) and boolean trajectoryPatched", () => {
+    const dir = tempDir();
+    const writer = createMetricsWriter({
+      agentDir: dir,
+      sessionHash: hashSessionId("sess-p3"),
+      modelLabel: MODEL_LABEL,
+      now: FIXED_NOW,
+    });
+    writer.write("job_end", {
+      jobId: "j-l2", outcome: "ready", reason: "ok", ms: 100, inputTokens: 10, outputTokens: 5,
+      escalationLevel: 2,
+    });
+    writer.write("apply", {
+      jobId: "j-l2", route: "boundary", site: "agent_settled", result: "ok",
+      tokensBefore: 10_000, estimatedTokensAfter: 3_000, summaryTokens: 500, notesBlocks: 1,
+      trajectoryPatched: true,
+    });
+    writer.close();
+    const rows = readLines(metricsPath(dir)).map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(rows[0]).toMatchObject({ escalationLevel: 2 });
+    expect(rows[1]).toMatchObject({ trajectoryPatched: true });
+
+    const dir2 = tempDir();
+    const bad = createMetricsWriter({ agentDir: dir2, sessionHash: hashSessionId("sess-p3b"), modelLabel: MODEL_LABEL, now: FIXED_NOW });
+    expectMetricsError(
+      () => writeRaw(bad, "job_end", { jobId: "j", outcome: "ready", reason: "ok", ms: 1, inputTokens: 0, outputTokens: 0, escalationLevel: 4 }),
+      "invalid-number",
+      "job_end.escalationLevel",
+    );
+    expectMetricsError(
+      () => writeRaw(bad, "apply", { jobId: "j", route: "boundary", site: "agent_settled", result: "ok", tokensBefore: 10, estimatedTokensAfter: 5, summaryTokens: 2, notesBlocks: 0, trajectoryPatched: "yes" }),
+      "invalid-boolean",
+      "apply.trajectoryPatched",
+    );
+    expectMetricsError(
+      () => writeRaw(bad, "job_end", { jobId: "j", outcome: "ready", reason: "ok", ms: 1, inputTokens: 0, outputTokens: 0, inBandUsed: "true" }),
+      "invalid-boolean",
+      "job_end.inBandUsed",
+    );
+    bad.close();
+  });
+
+  test("records optional job_end.inBandUsed boolean and omits when undefined", () => {
+    const dir = tempDir();
+    const writer = createMetricsWriter({
+      agentDir: dir,
+      sessionHash: hashSessionId("sess-inband"),
+      modelLabel: MODEL_LABEL,
+      now: FIXED_NOW,
+    });
+    writer.write("job_end", {
+      jobId: "j-ib1", outcome: "ready", reason: "ok", ms: 50, inputTokens: 10, outputTokens: 5,
+      inBandUsed: true,
+    });
+    writer.write("job_end", {
+      jobId: "j-ib2", outcome: "ready", reason: "ok", ms: 50, inputTokens: 10, outputTokens: 5,
+    });
+    writer.close();
+    const rows = readLines(metricsPath(dir)).map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(rows[0]).toMatchObject({ inBandUsed: true });
+    expect("inBandUsed" in rows[1]!).toBe(false);
+  });
 });

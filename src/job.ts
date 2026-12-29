@@ -64,15 +64,21 @@ import {
   type PolicyConfig,
   type RunEndState,
 } from "./policy";
+import type { V2FeatureConfig } from "./feature-config";
 import {
   estimateConservativeBranchTokens,
   estimateConservativeMessageTokens,
   estimateConservativePayloadTokens,
   prepareSource,
-  validateWarmCut,
+  validateWarmCutDetailed,
   type PrepareSourceInput,
   type PreparedSource,
+  type WarmCutValidation,
 } from "./prepare";
+import { reconcileLiveApplyAccounting } from "./token-accounting";
+import { sealVerbatimManifestV3, verifyVerbatimManifestV3 } from "./manifest-v3";
+import { sealVerbatimManifest, verifyVerbatimManifest } from "./verbatim-manifest";
+import { validateTrajectoryDelta, type TrajectoryEntryLike } from "./trajectory";
 import type { SurfaceFailureReason, VisibleSurface } from "./surface";
 
 /** The four observable phases; APPLYING is entered synchronously. */
@@ -84,6 +90,7 @@ export interface JobConfig {
   manifest?: boolean;
   manifestMaxChars?: number;
   policy: PolicyConfig;
+  v2?: V2FeatureConfig;
 }
 
 /** Metrics surface accepted by the job machine (a `MetricsWriter` fits). */
@@ -123,6 +130,7 @@ const SYSTEM_TIMERS: JobTimers = {
 /** The live cache tracker methods used here; `CacheStateTracker` fits. */
 export interface JobCache {
   state(model: CacheModelLike | undefined, query?: { keepAliveEnabled?: boolean }): CacheState;
+  remainingWarmMs?(model: CacheModelLike | undefined, query?: { keepAliveEnabled?: boolean }): number | null;
   baselineLocal(model: CacheModelLike): Promise<CacheState>;
   probeLocal(model: CacheModelLike): Promise<CacheState>;
   observeRequest(request: CacheRequestLike): void;
@@ -225,6 +233,7 @@ export interface JobSnapshot {
 
 export interface JobControllerOptions {
   readonly busy?: () => boolean;
+  readonly inFlightTools?: () => ReadonlySet<string>;
   gate: GateResult;
   config: JobConfig;
   metrics: JobMetricsWriter | null;
@@ -417,7 +426,7 @@ function diagnosticFields(
 ): Partial<
   Pick<
     MetricsFieldsFor<"job_end">,
-    "compactionModel" | "maxTokens" | "stopReason" | "attempts"
+    "compactionModel" | "maxTokens" | "stopReason" | "attempts" | "reasoningTokens" | "offloadedCount" | "maskedInputTokensSaved" | "escalationLevel" | "inBandUsed"
   >
 > {
   if (!diagnostics) return {};
@@ -430,6 +439,21 @@ function diagnosticFields(
       : {}),
     stopReason: diagnostics.stopReason,
     attempts: diagnostics.attempts,
+    ...(diagnostics.reasoningTokens !== undefined
+      ? { reasoningTokens: diagnostics.reasoningTokens }
+      : {}),
+    ...(diagnostics.offloadedCount !== undefined
+      ? { offloadedCount: diagnostics.offloadedCount }
+      : {}),
+    ...(diagnostics.maskedInputTokensSaved !== undefined
+      ? { maskedInputTokensSaved: diagnostics.maskedInputTokensSaved }
+      : {}),
+    ...(diagnostics.escalationLevel !== undefined
+      ? { escalationLevel: diagnostics.escalationLevel }
+      : {}),
+    ...(diagnostics.inBandUsed !== undefined
+      ? { inBandUsed: diagnostics.inBandUsed }
+      : {}),
   };
 }
 
@@ -456,8 +480,11 @@ function discardToJobEndReason(
   }
 }
 
+const EMPTY_TOOL_SET: ReadonlySet<string> = new Set();
+
 export class JobController {
   readonly #busy: () => boolean;
+  readonly #inFlightTools: () => ReadonlySet<string>;
   readonly #gate: GateResult;
   readonly #active: boolean;
   readonly #config: JobConfig;
@@ -519,9 +546,16 @@ export class JobController {
    * (for example after a builtin compaction) allows rewrites again.
    */
   #rewriteHoldoffTokens: number | null = null;
+  #deferredStartOnToolDrain = false;
+  #warmWakeTimer: { handle: JobTimerHandle; token: number } | undefined;
+
+  getPhase(): JobPhase {
+    return this.#phase;
+  }
 
   constructor(options: JobControllerOptions) {
     this.#busy = options.busy ?? (() => false);
+    this.#inFlightTools = options.inFlightTools ?? (() => EMPTY_TOOL_SET);
     this.#gate = options.gate;
     this.#active = options.gate.state === "active";
     this.#config = options.config;
@@ -591,6 +625,7 @@ export class JobController {
     this.#invalidateReads();
 
     this.#cancelPendingStart();
+    this.#cancelWarmWakeTimer();
     if (this.#idleTimer !== undefined) {
       try {
         this.#timers.clearInterval(this.#idleTimer);
@@ -624,6 +659,7 @@ export class JobController {
 
   turnEnd(ctx: JobContext): void {
     if (!this.#bind(ctx)) return;
+    this.#cancelWarmWakeTimer();
     try {
       this.#observeUsage();
       this.#observeNewCacheWarmEntries();
@@ -856,11 +892,31 @@ export class JobController {
     }
   }
 
+  onToolsDrained(ctx: JobContext): void {
+    if (!this.#bind(ctx)) return;
+    if (this.#inFlightTools().size > 0) return;
+    try {
+      if (this.#phase === "EMPTY" && this.#deferredStartOnToolDrain) {
+        this.#deferredStartOnToolDrain = false;
+        this.#maybeStartJob();
+      }
+      if (this.#phase === "READY" && ctx.isIdle()) {
+        this.#launchApply("agent_settled");
+      }
+    } catch {
+      this.#recordInternalError("tools-drained");
+    }
+  }
+
   #maybeStartJob(): void {
     if (!this.#active || this.#retired) return;
     if (this.#phase !== "EMPTY" || this.#pendingStart || this.#startRead) return;
     const ctx = this.#ctx;
     if (!ctx) return;
+    if (this.#inFlightTools().size > 0) {
+      this.#deferredStartOnToolDrain = true;
+      return;
+    }
 
     try {
       if (ctx.isCompacting?.() === true) return;
@@ -939,6 +995,10 @@ export class JobController {
 
   #startUsage(ctx: JobContext): { tokens: number; window: number; fallbackUsed: boolean } | undefined {
     if (ctx.isCompacting?.() === true) return undefined;
+    if (this.#inFlightTools().size > 0) {
+      this.#deferredStartOnToolDrain = true;
+      return undefined;
+    }
     const usage = this.#observeUsage();
     if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
 
@@ -1043,7 +1103,34 @@ export class JobController {
 
   async #runGeneration(job: JobRecord, token: number): Promise<void> {
     const manifestEnabled =
-      this.#config.mode === "notes+manifest" || this.#config.manifest === true;
+      this.#config.mode === "notes+manifest" ||
+      this.#config.mode === "cliff" ||
+      this.#config.manifest === true;
+    let genCacheState: CacheState = "unknown";
+    try {
+      genCacheState = this.#cache.state(this.#ctx?.model, {
+        keepAliveEnabled: this.#keepAliveEnabled,
+      });
+    } catch {
+      genCacheState = "unknown";
+    }
+    let previousCompactionDetails: Record<string, unknown> | undefined;
+    if (job.kind === "cliff-leaf" && this.#ctx) {
+      try {
+        const br = await this.#ctx.sessionManager.getBranch();
+        if (Array.isArray(br)) {
+          for (let i = br.length - 1; i >= 0; i--) {
+            const entry = br[i] as { type?: string; details?: unknown };
+            if (entry?.type === "compaction" && entry.details && typeof entry.details === "object") {
+              previousCompactionDetails = entry.details as Record<string, unknown>;
+              break;
+            }
+          }
+        }
+      } catch {
+        previousCompactionDetails = undefined;
+      }
+    }
     let outcome: GenerateOutcome;
     try {
       outcome = await this.#generate({
@@ -1056,6 +1143,10 @@ export class JobController {
           ? { manifestMaxChars: this.#config.manifestMaxChars }
           : {}),
         ...(job.concise ? { concise: true } : {}),
+        ...(this.#config.v2 ? { v2: this.#config.v2 } : {}),
+        ...(this.#ctx?.agentDir ? { agentDir: this.#ctx.agentDir } : {}),
+        cacheState: genCacheState,
+        ...(previousCompactionDetails ? { previousCompactionDetails } : {}),
         signal: job.controller.signal,
       });
     } catch {
@@ -1083,9 +1174,9 @@ export class JobController {
         return;
       }
       if (!this.#isLive(token) || this.#job !== job || !this.#branchContext(ctx)) return;
-      const mutation = this.#mutationReason(job, branch);
-      if (mutation !== undefined) {
-        this.#discard(mutation);
+      const mutation = this.#mutationCheck(job, branch);
+      if (!mutation.ok && !mutation.transient) {
+        this.#discard(mutation.reason);
         return;
       }
       if (outcome.result.firstKeptEntryId !== job.anchor.firstKeptEntryId) {
@@ -1148,11 +1239,13 @@ export class JobController {
         : outcome.reason === "truncated"
           ? "truncated"
           : "failed";
-    // The metrics line keeps the provider-error class; the footer stays coarse.
+    // The metrics line keeps the provider-error / Phase 1 diagnostic class; the footer stays coarse.
     const metricsReason =
       outcome.reason === "rate-limited" ||
       outcome.reason === "unavailable" ||
-      outcome.reason === "rejected"
+      outcome.reason === "rejected" ||
+      outcome.reason === "reasoning-exhausted" ||
+      outcome.reason === "no-reduction"
         ? outcome.reason
         : reason;
     this.#emit("job_end", {
@@ -1165,6 +1258,8 @@ export class JobController {
       ...diagnosticFields(outcome.diagnostics),
     });
     if (
+      this.#config.v2?.convergence.enabled !== true &&
+      outcome.reason !== "reasoning-exhausted" &&
       reason === "truncated" &&
       rewritesPreviousSummary(job.kind) &&
       job.source.previousSummary !== undefined
@@ -1294,14 +1389,59 @@ export class JobController {
     branch: readonly SessionEntry[],
   ): Promise<void> | undefined {
     if (!job.result) return undefined;
-    const mutation = this.#mutationReason(job, branch);
-    if (mutation !== undefined) {
-      this.#discard(mutation);
+    const mutation = this.#mutationCheck(job, branch);
+    if (!mutation.ok) {
+      if (mutation.transient) return undefined;
+      this.#discard(mutation.reason);
       return undefined;
     }
 
     const usage = this.#observeUsage({ branch });
     if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
+
+    let effectiveJob = job;
+    const hasAccountingInputs =
+      job.result.details?.structuralYield !== undefined || job.source.spanTokens !== undefined;
+    if (hasAccountingInputs) {
+      const preparedSaved =
+        job.result.details?.structuralYield?.savedTokens ??
+        Math.max(
+          0,
+          (job.source.spanTokens ?? 0) +
+            (job.source.previousSummaryTokens ?? 0) -
+            summaryTokens(job.result.summary),
+        );
+      const reconciled = reconcileLiveApplyAccounting({
+        currentBranchProjectedTokens: usage.tokens,
+        liveUsageTokens: usage.tokens,
+        savedTokens: preparedSaved,
+        preparedTokensBefore: job.result.tokensBefore,
+      });
+      if (!reconciled.beneficial) {
+        if (this.#config.v2?.enforcePositiveReduction === true) {
+          this.#discard("benefit");
+          return undefined;
+        }
+      } else {
+        effectiveJob = {
+          ...job,
+          result: {
+            ...job.result,
+            tokensBefore: reconciled.liveTokensBefore,
+            estimatedTokensAfter: reconciled.liveEstimatedTokensAfter,
+            ...(job.result.details
+              ? {
+                  details: {
+                    ...job.result.details,
+                    structuralYield: reconciled.structuralYield,
+                  },
+                }
+              : {}),
+          },
+        };
+      }
+    }
+    const effectiveResult = effectiveJob.result!;
 
     const appended = Math.max(0, usage.tokens - job.baselineTokens);
     const allowance = Math.max(
@@ -1311,6 +1451,71 @@ export class JobController {
     if (appended > allowance) {
       this.#discard("stale");
       return undefined;
+    }
+
+    const trajectoryMode = this.#config.v2?.trajectory ?? "off";
+    if (trajectoryMode !== "off") {
+      const traj = validateTrajectoryDelta({
+        branch: branch as unknown as readonly TrajectoryEntryLike[],
+        branchTailId: job.branchTailId,
+        summary: effectiveResult.summary,
+        manifestV3: effectiveResult.details?.verbatimManifestV3,
+        replacedTokens: (job.source.spanTokens ?? 0) + (job.source.previousSummaryTokens ?? 0),
+        appendedTokens: appended,
+        staleAllowance: allowance,
+        mode: trajectoryMode,
+      });
+      if (traj.action === "discard") {
+        this.#discard("stale", { accountFailure: false });
+        return undefined;
+      }
+      if (traj.action === "patch") {
+        let nextDetails = effectiveResult.details;
+        if (nextDetails) {
+          let nextV2Sealed = nextDetails.verbatimManifestSealed;
+          if (nextDetails.verbatimManifest && nextDetails.verbatimManifestSealed) {
+            const resealedV2 = sealVerbatimManifest(nextDetails.verbatimManifest, {
+              sessionId: nextDetails.verbatimManifestSealed.sessionId,
+              spanIndex: nextDetails.verbatimManifestSealed.spanIndex,
+              notesText: traj.patchedBaseSummary,
+              truncationBoundary: nextDetails.verbatimManifestSealed.truncationBoundary,
+              generatorArm: nextDetails.verbatimManifestSealed.generatorArm,
+              createdAt: nextDetails.verbatimManifestSealed.createdAt,
+            });
+            if (verifyVerbatimManifest(resealedV2).ok) nextV2Sealed = resealedV2;
+          }
+          let nextV3Sealed = nextDetails.verbatimManifestV3Sealed;
+          if (nextDetails.verbatimManifestV3 && nextDetails.verbatimManifestV3Sealed) {
+            const resealedV3 = sealVerbatimManifestV3(nextDetails.verbatimManifestV3, {
+              sessionId: nextDetails.verbatimManifestV3Sealed.sessionId,
+              spanIndex: nextDetails.verbatimManifestV3Sealed.spanIndex,
+              notesText: traj.patchedBaseSummary,
+            });
+            if (verifyVerbatimManifestV3(resealedV3).ok) nextV3Sealed = resealedV3;
+          }
+          nextDetails = {
+            ...nextDetails,
+            ...(nextV2Sealed ? { verbatimManifestSealed: nextV2Sealed } : {}),
+            ...(nextV3Sealed ? { verbatimManifestV3Sealed: nextV3Sealed } : {}),
+            earlyCompaction: {
+              ...nextDetails.earlyCompaction,
+              trajectoryPatched: true,
+            },
+          };
+        }
+        effectiveJob = {
+          ...effectiveJob,
+          result: {
+            ...effectiveResult,
+            summary: traj.patchedSummary,
+            estimatedTokensAfter: Math.max(
+              0,
+              (effectiveResult.estimatedTokensAfter ?? effectiveResult.tokensBefore) + traj.tokenDelta,
+            ),
+            ...(nextDetails ? { details: nextDetails } : {}),
+          },
+        };
+      }
     }
 
     let cacheState: CacheState = "unknown";
@@ -1333,8 +1538,8 @@ export class JobController {
       anchorValid: true,
       fingerprintValid: true,
       estimatedTokensAfter:
-        job.result.estimatedTokensAfter ??
-        Math.max(0, job.result.tokensBefore - summaryTokens(job.result.summary)),
+        effectiveResult.estimatedTokensAfter ??
+        Math.max(0, effectiveResult.tokensBefore - summaryTokens(effectiveResult.summary)),
       idle: ctx.isIdle(),
       hasPendingMessages: ctx.hasPendingMessages(),
       compacting: ctx.isCompacting?.() === true,
@@ -1353,15 +1558,34 @@ export class JobController {
         this.#lastAppliedTokens === null
           ? usage.tokens
           : Math.max(0, usage.tokens - this.#lastAppliedTokens),
+      cacheRemainingWarmMs:
+        this.#cache.remainingWarmMs?.(ctx.model, { keepAliveEnabled: this.#keepAliveEnabled }) ?? null,
+      deferBoundaryWhileWarm: this.#config.v2?.cacheScheduling.deferBoundaryWhileWarm === true,
+      warmBoundaryMaxDeferMs: this.#config.v2?.cacheScheduling.warmBoundaryMaxDeferMs,
       config: this.#config.policy,
     });
 
-    if (route === "none") return undefined;
+    if (route === "none") {
+      const remWarmMs =
+        this.#cache.remainingWarmMs?.(ctx.model, { keepAliveEnabled: this.#keepAliveEnabled }) ?? null;
+      const maxDefer = this.#config.v2?.cacheScheduling.warmBoundaryMaxDeferMs ?? 360_000;
+      if (
+        site === "agent_settled" &&
+        this.#config.v2?.cacheScheduling.deferBoundaryWhileWarm === true &&
+        remWarmMs !== null &&
+        remWarmMs > 0 &&
+        remWarmMs <= maxDefer
+      ) {
+        this.#armWarmWakeTimer(remWarmMs + 1_000);
+      }
+      return undefined;
+    }
     // The plan admits boundary applies only at agent_settled; the idle timer
     // is cold or threshold only.
     if (site === "timer" && route === "boundary") return undefined;
 
-    return this.#performApply(job, route, site);
+    this.#cancelWarmWakeTimer();
+    return this.#performApply(effectiveJob, route, site);
   }
 
   async #performApply(
@@ -1371,6 +1595,7 @@ export class JobController {
   ): Promise<void> {
     const ctx = this.#ctx;
     if (!ctx || !job.result) return;
+    const isCurrentJob = () => this.#job !== undefined && this.#job.id === job.id;
 
     try {
       if (ctx.isCompacting?.() === true) {
@@ -1406,7 +1631,7 @@ export class JobController {
       });
     } catch {
       if (this.#applyingJobId === job.id) this.#applyingJobId = undefined;
-      if (this.#retired || this.#job !== job || this.#phase !== "APPLYING") return;
+      if (this.#retired || !isCurrentJob() || this.#phase !== "APPLYING") return;
       this.#emitApply(job, route, site, "rejected");
       this.#discard("apply-rejected");
       return;
@@ -1420,7 +1645,7 @@ export class JobController {
     }
 
     if (this.#applyingJobId === job.id) this.#applyingJobId = undefined;
-    if (this.#retired || this.#job !== job || this.#phase !== "APPLYING") return;
+    if (this.#retired || !isCurrentJob() || this.#phase !== "APPLYING") return;
 
     if (result?.applied === true && result.reason === "ok") {
       this.#emitApply(job, route, site, "ok");
@@ -1461,6 +1686,7 @@ export class JobController {
   ): void {
     const compaction = job.result;
     if (!compaction) return;
+    const trajectoryPatched = compaction.details?.earlyCompaction.trajectoryPatched;
     this.#emit("apply", {
       jobId: job.id,
       route,
@@ -1472,6 +1698,7 @@ export class JobController {
         Math.max(0, compaction.tokensBefore - summaryTokens(compaction.summary)),
       summaryTokens: summaryTokens(compaction.summary),
       notesBlocks: countNotesBlocks(compaction.summary),
+      ...(trajectoryPatched !== undefined ? { trajectoryPatched } : {}),
     });
   }
 
@@ -1479,26 +1706,31 @@ export class JobController {
   // Discard / staleness
   // -------------------------------------------------------------------------
 
-  #mutationReason(job: JobRecord, entries: readonly SessionEntry[]): DiscardReason | undefined {
+  #mutationCheck(
+    job: JobRecord,
+    entries: readonly SessionEntry[],
+  ): WarmCutValidation | { readonly ok: false; readonly transient: false; readonly reason: DiscardReason } {
+    const fail = (reason: DiscardReason) => ({ ok: false as const, transient: false as const, reason });
     const tailIndex = entries.findIndex((entry) => entry.id === job.branchTailId);
-    if (tailIndex < 0) return "stale";
+    if (tailIndex < 0) return fail("stale");
 
     for (let index = tailIndex + 1; index < entries.length; index++) {
       const entry = entries[index];
-      if (entry.type === "context_edit") return "context-edit";
-      if (entry.type === "compaction") return "builtin-compact";
+      if (entry.type === "context_edit") return fail("context-edit");
+      if (entry.type === "compaction") return fail("builtin-compact");
     }
 
-    if (!anchorMatches(job.anchor, entries)) return "stale";
+    if (!anchorMatches(job.anchor, entries)) return fail("stale");
 
     const cutIndex = entries.findIndex((entry) => entry.id === job.source.firstKeptEntryId);
-    if (cutIndex < 0) return "stale";
+    if (cutIndex < 0) return fail("stale");
     const current = fingerprint(job.source.previousSummary, entries.slice(0, cutIndex));
-    if (current !== job.fingerprint) return "fingerprint-mismatch";
-    return validateWarmCut(entries, job.anchor.firstKeptEntryId);
+    if (current !== job.fingerprint) return fail("fingerprint-mismatch");
+    return validateWarmCutDetailed(entries, job.anchor.firstKeptEntryId, this.#inFlightTools());
   }
 
   #discard(reason: DiscardReason, options: { accountFailure?: boolean } = {}): void {
+    this.#cancelWarmWakeTimer();
     const job = this.#job;
     this.#invalidateReads();
     this.#cancelPendingStart();
@@ -1547,6 +1779,35 @@ export class JobController {
     const pending = this.#pendingStart;
     if (!pending) return;
     this.#pendingStart = undefined;
+    try {
+      this.#timers.clearTimeout(pending.handle);
+    } catch {
+      // Best effort.
+    }
+  }
+
+  #armWarmWakeTimer(delayMs: number): void {
+    this.#cancelWarmWakeTimer();
+    if (this.#retired) return;
+    const token = this.#token;
+    try {
+      const handle = this.#timers.setTimeout(() => {
+        this.#warmWakeTimer = undefined;
+        if (!this.#isLive(token)) return;
+        void this.#runIdleTimer(token).catch(() => {
+          this.#recordInternalError("warm-wake");
+        });
+      }, Math.max(1, Math.floor(delayMs)));
+      this.#warmWakeTimer = { handle, token };
+    } catch {
+      // Best effort.
+    }
+  }
+
+  #cancelWarmWakeTimer(): void {
+    const pending = this.#warmWakeTimer;
+    if (!pending) return;
+    this.#warmWakeTimer = undefined;
     try {
       this.#timers.clearTimeout(pending.handle);
     } catch {

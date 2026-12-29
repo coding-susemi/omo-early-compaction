@@ -496,4 +496,21 @@ describe("/early-compaction command", () => {
     expect(first).toContain("mode: rewrite");
     expect(surface.snapshot().totalApplies).toBe(0);
   });
+
+  test("statusText renders cliff mode, v2 summary, and offload blob count without affecting dormancy", () => {
+    const ui = new FakeUI();
+    const surface = createSurface({
+      ui,
+      hasUI: true,
+      gate: { state: "active" },
+      mode: "cliff",
+      v2Summary: "obs=summary manifest=v3 conv=on traj=patch arch=on defer=on inBand=off",
+      offloadCount: 3,
+    });
+    const text = surface.statusText();
+    expect(text).toContain("mode: cliff");
+    expect(text).toContain("v2: obs=summary manifest=v3 conv=on traj=patch arch=on defer=on inBand=off");
+    expect(text).toContain("offload blobs: 3");
+    expect(text).toContain("dormant: none");
+  });
 });

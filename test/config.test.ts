@@ -95,4 +95,24 @@ describe("resolveExtensionConfig", () => {
     expect(badManifest.configIssue).toBe("invalid");
     expect(badManifest.manifest).toBe(false);
   });
+
+  test("parses optional schema-1 v2 block without changing legacy defaults when absent", () => {
+    const legacy = resolveExtensionConfig({ schema: 1, mode: "notes" });
+    expect(legacy.v2).toBeUndefined();
+    expect(legacy.configIssue).toBeUndefined();
+
+    const withV2 = resolveExtensionConfig({
+      schema: 1,
+      mode: "notes",
+      v2: { fastModel: { provider: "google", modelId: "gemini-4-neon" }, enforcePositiveReduction: true },
+    });
+    expect(withV2.configIssue).toBeUndefined();
+    expect(withV2.v2?.fastModel).toEqual({ provider: "google", modelId: "gemini-4-neon" });
+    expect(withV2.v2?.enforcePositiveReduction).toBe(true);
+
+    const badV2 = resolveExtensionConfig({ schema: 1, mode: "notes", v2: { enforcePositiveReduction: "yes" } });
+    expect(badV2.configIssue).toBe("invalid");
+    expect(badV2.v2Issues?.length).toBeGreaterThan(0);
+    expect(badV2.v2?.enforcePositiveReduction).toBe(false);
+  });
 });

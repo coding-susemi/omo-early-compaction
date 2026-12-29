@@ -134,12 +134,17 @@ class FakeTimers implements JobTimers {
 
 class FakeCache implements JobCache {
   stateValue: CacheState = "unknown";
+  remainingWarmMsValue: number | null = null;
   readonly calls: string[] = [];
   lastRequest: CacheRequestLike | undefined;
 
   state(): CacheState {
     this.calls.push("state");
     return this.stateValue;
+  }
+
+  remainingWarmMs(): number | null {
+    return this.remainingWarmMsValue;
   }
 
   async baselineLocal(): Promise<CacheState> {
@@ -2111,5 +2116,76 @@ describe("usage: 0 / absent conservative fallback", () => {
       stopReason: "length",
       attempts: 4,
     });
+  });
+
+  test("fast-aborts reasoning-exhausted without notes fallback and records reasoningTokens", async () => {
+    const h = await makeHarness({
+      config: makeConfig("rewrite", {}),
+      generate: async () => ({
+        status: "failed",
+        reason: "reasoning-exhausted",
+        diagnostics: {
+          compactionModel: "google/gemini-4-neon",
+          maxTokens: 16_384,
+          stopReason: "length",
+          attempts: 1,
+          reasoningTokens: 13_107,
+        },
+      }),
+    });
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+    expect(h.generateCalls).toHaveLength(1);
+    expect(h.metrics.find("job_end").at(-1)?.fields).toMatchObject({
+      outcome: "failed",
+      reason: "reasoning-exhausted",
+      attempts: 1,
+      reasoningTokens: 13_107,
+    });
+  });
+
+  test("defers start while local tool is active and resumes on tool_execution_end drain", async () => {
+    const h = await makeHarness({});
+    await h.pi.emit("tool_execution_start", { toolCallId: "local-t1" }, h.ctx);
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+    expect(h.generateCalls).toHaveLength(0);
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+    await h.pi.emit("tool_execution_end", { toolCallId: "local-t1" }, h.ctx);
+    await flush();
+    expect(h.generateCalls).toHaveLength(1);
+  });
+
+  test("exposes getPhase, arms fenced warm-boundary wake timer, and cancels on shutdown", async () => {
+    const { DEFAULT_V2_CONFIG } = await import("../src/feature-config");
+    const h = await makeHarness({
+      config: {
+        mode: "notes",
+        policy: DEFAULTS,
+        allowRpcInteractive: false,
+        v2: {
+          ...DEFAULT_V2_CONFIG,
+          cacheScheduling: { deferBoundaryWhileWarm: true, warmBoundaryMaxDeferMs: 360_000, inBandSummary: false },
+        },
+      },
+    });
+    const ctrl = h.handle.getSession()!;
+    expect(ctrl.phase).toBe("EMPTY");
+    h.cache.stateValue = "warm";
+    h.cache.remainingWarmMsValue = 120_000;
+    await h.pi.emit("turn_end", { type: "turn_end" }, h.ctx);
+    await flush();
+    expect(h.generateCalls).toHaveLength(1);
+    const beforeSettled = h.timers.timeouts.length;
+    await h.pi.emit("agent_settled", { type: "agent_settled" }, h.ctx);
+    await flush();
+    // Should defer boundary and arm a wake timer for remainingWarmMs + 1_000 ms
+    expect(h.ctx.applyCalls).toHaveLength(0);
+    expect(h.timers.timeouts.some((t) => t.ms === 121_000)).toBe(true);
+    expect(h.timers.timeouts.length).toBeGreaterThanOrEqual(beforeSettled);
+
+    // Shutdown clears any armed wake timer cleanly
+    await h.pi.emit("session_shutdown", { type: "session_shutdown" }, h.ctx);
+    expect(h.timers.timeouts.filter((t) => t.ms === 121_000 && !t.cleared)).toHaveLength(0);
   });
 });

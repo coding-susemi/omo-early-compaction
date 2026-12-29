@@ -24,6 +24,7 @@ import {
   estimateTokens,
   serializeConversation,
   type CompactionResult,
+  type ExtensionContext,
 } from "@code-yeongyu/senpi";
 import type {
   Api,
@@ -44,12 +45,43 @@ import {
 } from "./builtin-port/task-intent";
 import { NOTES_HEADER_RE, summaryTokens } from "./constants";
 import {
+  isReasoningExhaustedEmpty,
   isResponseTruncated,
   isSummaryStructurallyComplete,
   resolveReasoningSuppressionOptions,
   splitSpanMessages,
   type ReasoningSuppressionOptions,
 } from "./generate-tuning";
+import type { CacheState } from "./cache-state";
+import {
+  appendAndAgeCliffLeaf,
+  createCliffLeafNode,
+  renderCliffGraphSummary,
+  seedCliffGraph,
+  type CliffCompactionGraph,
+} from "./cliff-graph";
+import {
+  DEFAULT_MAX_LLM_CALLS,
+  runConvergence,
+  type ConvergenceReason,
+  type EscalationLevel,
+  type LevelAttemptResult,
+} from "./convergence";
+import type { V2FeatureConfig } from "./feature-config";
+import {
+  boundVerbatimManifestV3,
+  computeManifestV3MaxChars,
+  extractVerbatimManifestV3,
+  mergeVerbatimManifestsV3,
+  sealVerbatimManifestV3,
+  verifyVerbatimManifestV3,
+  type ManifestV3MessageLike,
+  type SealedVerbatimManifestV3,
+  type VerbatimManifestV3,
+} from "./manifest-v3";
+import { planPreSummarizationMasking, type MaskableMessage } from "./observation";
+import { OffloadStore } from "./offload-store";
+import { computeCompactionAccounting, type StructuralYield } from "./token-accounting";
 import type { JobKind } from "./policy";
 import type { PreparedSource } from "./prepare";
 import {
@@ -158,6 +190,10 @@ export interface EarlyCompactionDetails {
   origin: typeof DETAILS_ORIGIN;
   verbatimManifest?: VerbatimManifest;
   verbatimManifestSealed?: SealedVerbatimManifest;
+  verbatimManifestV3?: VerbatimManifestV3;
+  verbatimManifestV3Sealed?: SealedVerbatimManifestV3;
+  structuralYield?: StructuralYield;
+  cliffGraph?: CliffCompactionGraph;
   earlyCompaction: {
     v: 1;
     kind: JobKind;
@@ -165,6 +201,8 @@ export interface EarlyCompactionDetails {
     jobId: string;
     manifest?: boolean;
     manifestTruncated?: boolean;
+    escalationLevel?: 1 | 2 | 3;
+    trajectoryPatched?: boolean;
   };
 }
 
@@ -191,6 +229,10 @@ export interface GenerateCompleteOptions extends ReasoningSuppressionOptions {
    * provider's session header and credential-affinity key.
    */
   sessionId?: string;
+  effort?: string;
+  thinkingBudgetTokens?: number;
+  cacheRetention?: "none" | "short" | "long";
+  serviceTier?: string;
 }
 
 /** The model registry surface this module needs. */
@@ -220,6 +262,7 @@ export interface GenerateContext {
   sessionManager?:
     | { getBranch(): readonly unknown[] | Promise<readonly unknown[]>; getSessionId?(): string | undefined }
     | undefined;
+  getPromptCachePrefixRequest?: ExtensionContext["getPromptCachePrefixRequest"];
 }
 
 export interface GenerateInput {
@@ -239,6 +282,14 @@ export interface GenerateInput {
   concise?: boolean;
   /** Caller abort signal (job cancellation). */
   signal?: AbortSignal;
+  /** Optional schema-1 v2 feature flags (legacy defaults when absent). */
+  v2?: V2FeatureConfig;
+  /** Optional agent dir enabling Stage A observation offloading. */
+  agentDir?: string;
+  /** Optional live prompt-cache state for opt-in in-band prefix reuse. */
+  cacheState?: CacheState;
+  /** Optional previous compaction entry details for CliffCompaction graph seeding. */
+  previousCompactionDetails?: Record<string, unknown>;
   /** Injectable clock for deterministic headers. */
   now?: () => Date;
 }
@@ -251,6 +302,8 @@ export type GenerateSkipReason =
 export type GenerateFailureReason =
   | "auth"
   | "truncated"
+  | "reasoning-exhausted"
+  | "no-reduction"
   | "empty"
   | "error"
   | "rate-limited"
@@ -291,6 +344,11 @@ export interface GenerateDiagnostics {
   readonly maxTokens?: number;
   readonly stopReason: GenerateStopReason;
   readonly attempts: number;
+  readonly reasoningTokens?: number;
+  readonly offloadedCount?: number;
+  readonly maskedInputTokensSaved?: number;
+  readonly escalationLevel?: 1 | 2 | 3;
+  readonly inBandUsed?: boolean;
 }
 
 export type GenerateOutcome =
@@ -377,7 +435,7 @@ export function outputCap(
 ): number {
   const reserveCap = Math.floor(SOURCE_FIT_RATIO * reserveTokens);
   let raw: number;
-  if (kind === "notes") {
+  if (kind === "notes" || kind === "cliff-leaf") {
     raw = reserveCap;
   } else if (kind === "rewrite-first") {
     const rewriteFirstHeadroom = Math.min(
@@ -397,7 +455,7 @@ export function generationMaxDurationMs(
   kind: JobKind,
   configured: number | undefined,
 ): number {
-  if (kind === "notes") return NOTES_MAX_DURATION_MS;
+  if (kind === "notes" || kind === "cliff-leaf") return NOTES_MAX_DURATION_MS;
   return configured ?? DEFAULT_REWRITE_MAX_DURATION_MS;
 }
 
@@ -407,7 +465,7 @@ function promptFor(
   previousSummary: string | undefined,
   taskIntent: string | undefined,
 ): BuiltPrompt {
-  if (kind === "notes") return buildNotesPrompt(previousSummary);
+  if (kind === "notes" || kind === "cliff-leaf") return buildNotesPrompt(previousSummary);
   const promptFamily = resolvePromptFamily(model);
   if (kind === "rewrite-first") {
     return buildPrompt({ variant: "default", promptFamily });
@@ -438,6 +496,39 @@ Finish every required section and closing tag cleanly.`,
  * instruction is a second text block of the same user message, so the prompt
  * string stays byte-for-byte what `buildPrompt` produced.
  */
+const PREFIX_CACHEABLE_APIS = new Set<string>([
+  "anthropic-messages",
+  "openai-responses",
+  "azure-openai-responses",
+  "openai-codex-responses",
+  "google-generative-ai",
+  "google-gemini-cli",
+  "google-vertex",
+]);
+
+function extractNextStepsSnippet(summary: string): string {
+  const m = /(?:^|\n)#{1,4}\s*(?:next\s*steps|다음\s*단계)[^\n]*\n([\s\S]*?)(?=\n#{1,4}\s|$)/i.exec(summary);
+  const raw = (m ? m[1] : summary.slice(-600)) ?? "";
+  return raw.trim().slice(0, 800);
+}
+
+function buildCliffReferenceContext(graph: CliffCompactionGraph): string {
+  const active = graph.nodes.filter((n) => n.state === "active");
+  const latest = active[active.length - 1];
+  const parts: string[] = [];
+  if (graph.pinnedTaskIntent.trim()) parts.push(`Pinned Intent: ${graph.pinnedTaskIntent.trim()}`);
+  if (latest) {
+    const next = extractNextStepsSnippet(latest.summary);
+    if (next) parts.push(`Latest Active Next Steps:\n${next}`);
+  }
+  return parts.length === 0 ? "" : `<reference-context>\n${parts.join("\n\n")}\n</reference-context>`;
+}
+
+function totalUsageTokens(usage: Usage | undefined): number {
+  if (!usage) return 0;
+  return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+
 function requestContext(prompt: BuiltPrompt, conversation: string): Context {
   return {
     systemPrompt: prompt.system,
@@ -537,7 +628,16 @@ export async function generateCompaction(
   settings ??= {};
 
   let model: Model<Api> | undefined;
-  if (settings.model !== undefined && settings.model !== "") {
+  if (input.v2?.fastModel) {
+    model = ctx.modelRegistry.find(input.v2.fastModel.provider, input.v2.fastModel.modelId);
+    if (!model) {
+      return {
+        status: "skipped",
+        reason: "model-unresolved",
+        diagnostics: { stopReason: "none", attempts: 0 },
+      };
+    }
+  } else if (settings.model !== undefined && settings.model !== "") {
     const slash = settings.model.indexOf("/");
     if (slash <= 0 || slash === settings.model.length - 1) {
       return {
@@ -586,6 +686,10 @@ export async function generateCompaction(
   }
 
   const modelLabel = `${model.provider}/${model.id}`;
+  let offloadedCount: number | undefined;
+  let maskedInputTokensSaved: number | undefined;
+  let escalationLevel: EscalationLevel | undefined;
+  let inBandUsed: boolean | undefined;
   const diagnostics = (
     maxTokensUsed: number | undefined,
     stopReason: GenerateStopReason,
@@ -595,10 +699,15 @@ export async function generateCompaction(
     ...(maxTokensUsed !== undefined ? { maxTokens: maxTokensUsed } : {}),
     stopReason,
     attempts,
+    ...(offloadedCount !== undefined ? { offloadedCount } : {}),
+    ...(maskedInputTokensSaved !== undefined ? { maskedInputTokensSaved } : {}),
+    ...(escalationLevel !== undefined ? { escalationLevel } : {}),
+    ...(inBandUsed !== undefined ? { inBandUsed } : {}),
   });
 
   // ---- prompt, input and size fit ---------------------------------------
-  const manifestEnabled = input.manifest === true;
+  const useV3Manifest = input.v2?.manifestVersion === 3;
+  const manifestEnabled = input.manifest === true || useV3Manifest;
   const previousSummary = source.previousSummary;
   const promptPreviousSummary =
     manifestEnabled && previousSummary !== undefined
@@ -615,6 +724,49 @@ export async function generateCompaction(
   const mergedManifest = manifestEnabled
     ? mergeVerbatimManifests(priorManifest, rawSpanManifest)
     : undefined;
+  let mergedManifestV3: VerbatimManifestV3 | undefined = useV3Manifest
+    ? mergeVerbatimManifestsV3(
+        source.previousManifestV3,
+        extractVerbatimManifestV3(source.spanMessages as readonly ManifestV3MessageLike[]),
+      )
+    : undefined;
+
+  const offloadStore =
+    input.agentDir && ((input.v2 && input.v2.observation.mode !== "off") || kind === "cliff-leaf")
+      ? new OffloadStore({
+          agentDir: input.agentDir,
+          sessionId: ctx.sessionManager?.getSessionId?.() ?? jobId,
+          maxBlobBytes: input.v2?.archive.maxBlobBytes,
+          maxSessionBytes: input.v2?.archive.maxSessionBytes,
+          maxBlobs: input.v2?.archive.maxBlobs,
+          retentionDays: input.v2?.archive.retentionDays,
+        })
+      : undefined;
+  let offloadedHandles: string[] = [];
+  let messagesForLlm: PreparedSource["spanMessages"] = source.spanMessages;
+  if (input.v2 && input.v2.observation.mode !== "off" && offloadStore) {
+    const store = offloadStore;
+    const masked = planPreSummarizationMasking({
+      spanMessages: source.spanMessages as readonly MaskableMessage[],
+      spanEntryIds: source.spanEntryIds ?? source.spanMessages.map((_, i) => ({ entryId: `idx-${i}`, messageOrdinal: 0 })),
+      minChars: input.v2.observation.minChars,
+      keepRecentTurns: input.v2.observation.recentTurns,
+      keepRecentMinTokens: input.v2.observation.recentMinTokens,
+      offload: (raw, meta) => store.write("obs", raw, meta),
+    });
+    if (masked.offloadedHandles.length > 0) {
+      messagesForLlm = masked.maskedMessages as PreparedSource["spanMessages"];
+      offloadedHandles = [...masked.offloadedHandles];
+      offloadedCount = masked.offloadedHandles.length;
+      maskedInputTokensSaved = masked.savedTokens;
+      if (mergedManifestV3) {
+        mergedManifestV3 = {
+          ...mergedManifestV3,
+          pinnedIdentifiers: [...new Set([...mergedManifestV3.pinnedIdentifiers, ...masked.offloadedHandles])],
+        };
+      }
+    }
+  }
 
   let inheritedTaskIntent = input.inheritedTaskIntent;
   if (inheritedTaskIntent === undefined && ctx.sessionManager) {
@@ -630,8 +782,23 @@ export async function generateCompaction(
     return { status: "aborted", diagnostics: diagnostics(undefined, "aborted", 0) };
   }
 
-  const prompt = promptFor(kind, model, promptPreviousSummary, inheritedTaskIntent);
-  const conversation = serializeConversation(convertToLlm(source.spanMessages));
+  const cliffGraph =
+    kind === "cliff-leaf"
+      ? seedCliffGraph({
+          contextWindow: model.contextWindow,
+          pinnedTaskIntent: inheritedTaskIntent,
+          previousCompaction: {
+            ...(previousSummary !== undefined ? { summary: previousSummary } : {}),
+            ...(input.previousCompactionDetails ? { details: input.previousCompactionDetails } : {}),
+          },
+        })
+      : undefined;
+  const cliffRef = cliffGraph ? buildCliffReferenceContext(cliffGraph) : "";
+  const prompt =
+    kind === "cliff-leaf"
+      ? buildNotesPrompt(cliffRef || undefined)
+      : promptFor(kind, model, promptPreviousSummary, inheritedTaskIntent);
+  const conversation = serializeConversation(convertToLlm(messagesForLlm));
 
   const reserveTokens =
     typeof settings.reserveTokens === "number" &&
@@ -663,23 +830,28 @@ export async function generateCompaction(
   const baseInputTokens = textTokens(conversation) + textTokens(prompt.user);
   const probePrompt = input.concise ? concisePrompt(prompt, desiredMaxTokens) : prompt;
   const maxAllowedOutput = sourceWindowBudget - baseInputTokens - textTokens(probePrompt.system);
+  const convergenceEnabled = input.v2?.convergence.enabled === true;
   const minRequiredCap = kind === "rewrite-first" ? reserveFloorCap : desiredMaxTokens;
-  if (maxAllowedOutput < minRequiredCap) {
+  let fitsLevel1 = maxAllowedOutput >= minRequiredCap;
+  if (!fitsLevel1 && !convergenceEnabled) {
     return {
       status: "skipped",
       reason: "source-too-large",
       diagnostics: diagnostics(desiredMaxTokens, "none", 0),
     };
   }
-  const maxTokens = Math.max(minRequiredCap, Math.min(desiredMaxTokens, maxAllowedOutput));
+  const maxTokens = Math.max(minRequiredCap, Math.min(desiredMaxTokens, Math.max(minRequiredCap, maxAllowedOutput)));
   const initialPrompt = input.concise ? concisePrompt(prompt, maxTokens) : prompt;
   const availableSystemTokens = sourceWindowBudget - baseInputTokens - maxTokens;
   if (textTokens(initialPrompt.system) > availableSystemTokens) {
-    return {
-      status: "skipped",
-      reason: "source-too-large",
-      diagnostics: diagnostics(maxTokens, "none", 0),
-    };
+    fitsLevel1 = false;
+    if (!convergenceEnabled) {
+      return {
+        status: "skipped",
+        reason: "source-too-large",
+        diagnostics: diagnostics(maxTokens, "none", 0),
+      };
+    }
   }
 
   // ---- auth --------------------------------------------------------------
@@ -711,6 +883,7 @@ export async function generateCompaction(
     kind,
     settings.summarizationMaxDurationMs,
   );
+  const deadlineAt = Date.now() + deadline;
   const timer = setTimeout(() => controller.abort(), deadline);
   const timerWithUnref = timer as unknown as { unref?: () => void };
   timerWithUnref.unref?.();
@@ -724,7 +897,7 @@ export async function generateCompaction(
 
   try {
     const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-    const suppression = resolveReasoningSuppressionOptions(requestModel);
+    const suppression = resolveReasoningSuppressionOptions(requestModel, { mode: "out-of-band" });
     const baseOptions: Omit<GenerateCompleteOptions, "maxTokens"> = {
       ...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
       ...(auth.headers !== undefined ? { headers: auth.headers } : {}),
@@ -750,6 +923,242 @@ export async function generateCompaction(
       return res;
     };
 
+    // Opt-in in-band prefix-exact summary reuse (strict 7-condition gate; excluded for cliff-leaf).
+    const wantInBand = input.v2?.cacheScheduling.inBandSummary === true;
+    let inBandSucceeded = false;
+    if (
+      wantInBand &&
+      kind !== "cliff-leaf" &&
+      typeof ctx.getPromptCachePrefixRequest === "function" &&
+      ctx.model !== undefined &&
+      ctx.model.provider === model.provider &&
+      ctx.model.id === model.id &&
+      !isLocalBaseUrl(requestModel.baseUrl) &&
+      input.cacheState === "warm" &&
+      PREFIX_CACHEABLE_APIS.has(model.api)
+    ) {
+      inBandUsed = false;
+      const prefixResult = await ctx.getPromptCachePrefixRequest({ signal: controller.signal });
+      if (prefixResult.status === "ready") {
+        const req = prefixResult.request;
+        const reqRetention = req.options.cacheRetention;
+        if (
+          req.model.provider === model.provider &&
+          req.model.id === model.id &&
+          reqRetention !== "none"
+        ) {
+          const prefixMessages = convertToLlm(
+            (source.prefixMessagesToCut ?? messagesForLlm) as Parameters<typeof convertToLlm>[0],
+          );
+          const inBandContext: Context = {
+            ...req.context,
+            messages: [
+              ...prefixMessages,
+              {
+                role: "user",
+                content: [{ type: "text", text: prompt.user }],
+                timestamp: Date.now(),
+              },
+            ],
+          };
+          const inBandTokens =
+            textTokens(inBandContext.systemPrompt ?? "") +
+            textTokens(prompt.user) +
+            prefixMessages.reduce((sum, m) => sum + estimateTokens(m), 0) +
+            maxTokens;
+          if (inBandTokens <= sourceWindowBudget) {
+            const inBandSupp = resolveReasoningSuppressionOptions(requestModel, { mode: "in-band" });
+            attempts += 1;
+            lastMaxTokens = maxTokens;
+            const inBandRes = await ctx.modelRegistry.complete(
+              requestModel,
+              inBandContext,
+              {
+                ...req.options,
+                ...inBandSupp,
+                maxTokens,
+                signal: controller.signal,
+              } as GenerateCompleteOptions,
+            );
+            lastStopReason = toGenerateStopReason(inBandRes.stopReason);
+            if (controller.signal.aborted || inBandRes.stopReason === "aborted") {
+              return { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) };
+            }
+            if (inBandRes.stopReason === "error") {
+              const cls = classifyProviderError(inBandRes.errorMessage);
+              if (cls === "auth" || cls === "rate-limited" || cls === "unavailable" || cls === "rejected") {
+                return { status: "failed", reason: cls, diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts) };
+              }
+            } else if (inBandRes.stopReason !== "toolUse") {
+              const ibText = responseText(inBandRes);
+              const ibExhausted = isReasoningExhaustedEmpty(inBandRes, ibText);
+              const ibTrunc = isResponseTruncated({
+                response: inBandRes,
+                rawText: ibText,
+                maxTokens,
+                truncationRatio: TRUNCATION_RATIO,
+                kind,
+              });
+              if (!ibExhausted.exhausted && !ibTrunc && ibText.trim() !== "") {
+                response = inBandRes;
+                finalUsage = inBandRes.usage;
+                rawText = ibText;
+                inBandUsed = true;
+                inBandSucceeded = true;
+                escalationLevel = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!inBandSucceeded && convergenceEnabled) {
+      let convSpanTokens = source.spanTokens ?? 0;
+      if (source.spanTokens === undefined) {
+        for (const m of source.spanMessages) convSpanTokens += estimateTokens(m);
+      }
+      const convPrevTokens = source.previousSummaryTokens ?? previousSummaryTokenCount;
+      const convReplacedTokens =
+        kind === "notes" || kind === "rewrite-first" || kind === "cliff-leaf"
+          ? convSpanTokens
+          : convSpanTokens + convPrevTokens;
+
+      const wrapCall = async (
+        p: BuiltPrompt,
+        convText: string,
+        cap: number,
+      ): Promise<LevelAttemptResult> => {
+        if (controller.signal.aborted) return { status: "error", reason: "aborted" };
+        const res = await callComplete(p, convText, cap);
+        finalUsage = finalUsage ? mergeUsage(finalUsage, res.usage) : res.usage;
+        const uTok = totalUsageTokens(res.usage);
+        if (controller.signal.aborted || res.stopReason === "aborted") {
+          return { status: "error", reason: "aborted", usageTokens: uTok };
+        }
+        if (res.stopReason === "error") {
+          const cls = classifyProviderError(res.errorMessage);
+          return { status: "error", reason: cls as ConvergenceReason, usageTokens: uTok };
+        }
+        const txt = responseText(res);
+        if (isReasoningExhaustedEmpty(res, txt).exhausted) {
+          return { status: "error", reason: "reasoning-exhausted", usageTokens: uTok };
+        }
+        if (isResponseTruncated({ response: res, rawText: txt, maxTokens: cap, truncationRatio: TRUNCATION_RATIO, kind })) {
+          return { status: "error", reason: "truncated", usageTokens: uTok };
+        }
+        if (!txt.trim()) return { status: "error", reason: "error", usageTokens: uTok };
+        response = res;
+        return { status: "ok", text: txt, usageTokens: uTok };
+      };
+
+      const remainingCalls = Math.max(1, Math.min(DEFAULT_MAX_LLM_CALLS, input.v2!.convergence.maxLlmCalls) - attempts);
+      const convAt = input.now?.() ?? new Date();
+      const convResult = await runConvergence({
+        kind,
+        spanMessages: messagesForLlm,
+        replacedTokens: convReplacedTokens,
+        maxTokens,
+        fitsLevel1,
+        maxLlmCalls: remainingCalls,
+        remainingMs: () => Math.max(0, deadlineAt - Date.now()),
+        allowLevel3Fallback: input.v2!.convergence.allowLevel3Fallback,
+        ...(inheritedTaskIntent ? { inheritedTaskIntent } : {}),
+        ...(mergedManifestV3 ? { manifestV3: mergedManifestV3 } : {}),
+        runDirect: ({ concise, maxTokensCap }) =>
+          wrapCall(concise ? concisePrompt(prompt, maxTokensCap) : prompt, conversation, maxTokensCap),
+        runChunk: (chunk, idx, total) => {
+          const chunkPrompt: BuiltPrompt = {
+            system: prompt.system,
+            user: `Summarize chunk ${idx + 1}/${total} concisely preserving exact file paths, commands, errors, and next steps.`,
+          };
+          const chunkConv = serializeConversation(convertToLlm(chunk));
+          const chunkCap = boundedMaxTokens(Math.max(512, Math.floor(maxTokens * 0.65)), model.maxTokens);
+          return wrapCall(chunkPrompt, chunkConv, chunkCap);
+        },
+        runReduce: (partials) => {
+          const reducePrompt: BuiltPrompt = {
+            system: prompt.system,
+            user: `Merge these ${partials.length} partial summaries into one concise, coherent summary preserving exact paths, checks, failures, and next steps.`,
+          };
+          const reduceConv = partials.map((p, i) => `### Part ${i + 1}\n${p}`).join("\n\n");
+          return wrapCall(reducePrompt, reduceConv, maxTokens);
+        },
+        assembleFullSummary: (fallbackBody) => {
+          const fbBase =
+            kind === "notes"
+              ? `${promptPreviousSummary ?? ""}\n\n---\n${notesHeader(source.firstSpanEntryId, source.lastSpanEntryId, convAt)}\n${fallbackBody}`
+              : kind === "cliff-leaf" && cliffGraph
+                ? renderCliffGraphSummary(
+                    appendAndAgeCliffLeaf(
+                      cliffGraph,
+                      createCliffLeafNode({
+                        spanIndex: source.compactionSpanIndex ?? 0,
+                        firstSpanEntryId: source.firstSpanEntryId,
+                        lastSpanEntryId: source.lastSpanEntryId,
+                        createdAt: convAt.toISOString(),
+                        summary: fallbackBody,
+                        sourceTokens: convSpanTokens,
+                        offloadHandles: offloadedHandles,
+                      }),
+                    ),
+                  )
+                : fallbackBody;
+          if (!manifestEnabled || !mergedManifest) return fbBase;
+          const fbBaseTok = summaryTokens(fbBase);
+          if (useV3Manifest && mergedManifestV3) {
+            const fbBudget = computeManifestV3MaxChars({
+              contextWindow,
+              baseTokens: fbBaseTok,
+              keptTokens: source.keptTokens ?? Math.max(0, source.tokensBefore - convSpanTokens),
+              tokensBefore: source.tokensBefore,
+              ...(typeof input.manifestMaxChars === "number" ? { overrideMaxChars: Math.floor(input.manifestMaxChars) } : {}),
+            });
+            const fbBounded = boundVerbatimManifestV3(mergedManifestV3, fbBudget);
+            return fbBounded.text ? `${fbBase}\n\n${fbBounded.text}` : fbBase;
+          }
+          const cfgChars =
+            typeof input.manifestMaxChars === "number" && Number.isFinite(input.manifestMaxChars) && input.manifestMaxChars >= 0
+              ? Math.floor(input.manifestMaxChars)
+              : DEFAULT_MANIFEST_MAX_CHARS;
+          const winCap = Math.max(fbBaseTok, Math.floor(0.25 * contextWindow));
+          const remChars = Math.max(0, winCap - fbBaseTok) * 4;
+          const fbBounded = boundVerbatimManifest(mergedManifest, Math.min(cfgChars, remChars));
+          return fbBounded.text ? `${fbBase}\n\n${fbBounded.text}` : fbBase;
+        },
+      });
+      escalationLevel = convResult.escalationLevel;
+      if (convResult.status === "failed") {
+        if (convResult.reason === "aborted") {
+          return { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) };
+        }
+        return {
+          status: "failed",
+          reason: convResult.reason as GenerateFailureReason,
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      rawText = convResult.text;
+      if (!response) {
+        response = {
+          role: "assistant",
+          content: [{ type: "text", text: rawText }],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 0,
+            output: summaryTokens(rawText),
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: summaryTokens(rawText),
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      }
+    } else if (!inBandSucceeded) {
     let attemptPrompt = initialPrompt;
     let attemptMaxTokens = maxTokens;
     let needsSplitFallback = false;
@@ -777,6 +1186,17 @@ export async function generateCompaction(
       }
 
       rawText = responseText(response);
+      const exhausted = isReasoningExhaustedEmpty(response, rawText);
+      if (exhausted.exhausted) {
+        return {
+          status: "failed",
+          reason: "reasoning-exhausted",
+          diagnostics: {
+            ...diagnostics(lastMaxTokens, lastStopReason, attempts),
+            reasoningTokens: exhausted.reasoningTokens,
+          },
+        };
+      }
       const truncated = isResponseTruncated({
         response,
         rawText,
@@ -879,6 +1299,17 @@ export async function generateCompaction(
         };
       }
       const firstRaw = responseText(firstRes);
+      const firstExhausted = isReasoningExhaustedEmpty(firstRes, firstRaw);
+      if (firstExhausted.exhausted) {
+        return {
+          status: "failed",
+          reason: "reasoning-exhausted",
+          diagnostics: {
+            ...diagnostics(lastMaxTokens, lastStopReason, attempts),
+            reasoningTokens: firstExhausted.reasoningTokens,
+          },
+        };
+      }
       if (
         isResponseTruncated({
           response: firstRes,
@@ -955,6 +1386,17 @@ export async function generateCompaction(
         };
       }
       rawText = responseText(secondRes);
+      const secondExhausted = isReasoningExhaustedEmpty(secondRes, rawText);
+      if (secondExhausted.exhausted) {
+        return {
+          status: "failed",
+          reason: "reasoning-exhausted",
+          diagnostics: {
+            ...diagnostics(lastMaxTokens, lastStopReason, attempts),
+            reasoningTokens: secondExhausted.reasoningTokens,
+          },
+        };
+      }
       if (
         isResponseTruncated({
           response: secondRes,
@@ -972,6 +1414,7 @@ export async function generateCompaction(
       }
       response = secondRes;
       finalUsage = mergeUsage(firstRes.usage, secondRes.usage);
+    }
     }
   } catch (error) {
     return controller.signal.aborted
@@ -1010,16 +1453,37 @@ export async function generateCompaction(
   const priorNotesBlocks = input.notesBlocks ?? countNotesBlocks(promptPreviousSummary);
   const notesBlocks = kind === "notes" ? priorNotesBlocks + 1 : 0;
 
+  const updatedCliffGraph =
+    kind === "cliff-leaf" && cliffGraph
+      ? appendAndAgeCliffLeaf(
+          cliffGraph,
+          createCliffLeafNode({
+            spanIndex: source.compactionSpanIndex ?? 0,
+            firstSpanEntryId: source.firstSpanEntryId,
+            lastSpanEntryId: source.lastSpanEntryId,
+            createdAt: at.toISOString(),
+            summary: body,
+            sourceTokens: source.spanTokens ?? source.spanMessages.reduce((s, m) => s + estimateTokens(m), 0),
+            offloadHandles: offloadedHandles,
+          }),
+          offloadStore,
+        )
+      : undefined;
+
   const baseSummary =
     kind === "notes"
       ? `${promptPreviousSummary ?? ""}\n\n---\n` +
         `${notesHeader(source.firstSpanEntryId, source.lastSpanEntryId, at)}\n` +
         body
-      : body;
+      : updatedCliffGraph
+        ? renderCliffGraphSummary(updatedCliffGraph)
+        : body;
 
   let summary = baseSummary;
   let finalManifest: VerbatimManifest | undefined;
   let sealedManifest: SealedVerbatimManifest | undefined;
+  let finalManifestV3: VerbatimManifestV3 | undefined;
+  let sealedManifestV3: SealedVerbatimManifestV3 | undefined;
   let manifestTruncated = false;
 
   if (manifestEnabled && mergedManifest) {
@@ -1052,21 +1516,63 @@ export async function generateCompaction(
         diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
       };
     }
-    if (bounded.text) {
+    if (useV3Manifest && mergedManifestV3) {
+      const v3Budget = computeManifestV3MaxChars({
+        contextWindow,
+        baseTokens,
+        keptTokens: source.keptTokens ?? Math.max(0, source.tokensBefore - (source.spanTokens ?? 0)),
+        tokensBefore: source.tokensBefore,
+        ...(typeof input.manifestMaxChars === "number" ? { overrideMaxChars: Math.floor(input.manifestMaxChars) } : {}),
+      });
+      const boundedV3 = boundVerbatimManifestV3(mergedManifestV3, v3Budget);
+      manifestTruncated = boundedV3.truncated;
+      finalManifestV3 = boundedV3.manifest;
+      sealedManifestV3 = sealVerbatimManifestV3(finalManifestV3, {
+        sessionId: sessionId ?? jobId,
+        spanIndex: source.compactionSpanIndex ?? 0,
+        notesText: baseSummary,
+      });
+      if (!verifyVerbatimManifestV3(sealedManifestV3).ok) {
+        return {
+          status: "failed",
+          reason: "error",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      if (boundedV3.text) summary = `${baseSummary}\n\n${boundedV3.text}`;
+    } else if (bounded.text) {
       summary = `${baseSummary}\n\n${bounded.text}`;
     }
   }
 
-  let spanTokens = 0;
-  for (const message of source.spanMessages) spanTokens += estimateTokens(message);
-  const replacedTokens =
-    kind === "notes" || kind === "rewrite-first"
+  let spanTokens = source.spanTokens ?? 0;
+  if (source.spanTokens === undefined) {
+    for (const message of source.spanMessages) spanTokens += estimateTokens(message);
+  }
+  const accountedPreviousSummaryTokens = source.previousSummaryTokens ?? previousSummaryTokenCount;
+  const accountedKeptTokens =
+    source.keptTokens ?? Math.max(0, source.tokensBefore - spanTokens - accountedPreviousSummaryTokens);
+  const accounting = computeCompactionAccounting({
+    previousSummaryTokens: accountedPreviousSummaryTokens,
+    spanTokens,
+    keptTokens: accountedKeptTokens,
+    projectedTokensBefore: source.tokensBefore,
+    newSummaryTokens: summaryTokens(summary),
+  });
+  if (input.v2?.enforcePositiveReduction === true && !accounting.beneficial) {
+    return {
+      status: "failed",
+      reason: "no-reduction",
+      diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+    };
+  }
+  const legacyReplacedTokens =
+    kind === "notes" || kind === "rewrite-first" || kind === "cliff-leaf"
       ? spanTokens
       : spanTokens + previousSummaryTokenCount;
-  const estimatedTokensAfter = Math.max(
-    0,
-    source.tokensBefore - replacedTokens + summaryTokens(summary),
-  );
+  const estimatedTokensAfter = accounting.beneficial
+    ? accounting.estimatedTokensAfter
+    : Math.max(0, source.tokensBefore - legacyReplacedTokens + summaryTokens(summary));
 
   const details: EarlyCompactionDetails = {
     schema: SUMMARY_SCHEMA,
@@ -1074,6 +1580,10 @@ export async function generateCompaction(
     origin: DETAILS_ORIGIN,
     ...(finalManifest ? { verbatimManifest: finalManifest } : {}),
     ...(sealedManifest ? { verbatimManifestSealed: sealedManifest } : {}),
+    ...(finalManifestV3 ? { verbatimManifestV3: finalManifestV3 } : {}),
+    ...(sealedManifestV3 ? { verbatimManifestV3Sealed: sealedManifestV3 } : {}),
+    ...(accounting.beneficial ? { structuralYield: accounting.structuralYield } : {}),
+    ...(updatedCliffGraph ? { cliffGraph: updatedCliffGraph } : {}),
     earlyCompaction: {
       v: 1,
       kind,
@@ -1081,6 +1591,7 @@ export async function generateCompaction(
       jobId,
       ...(manifestEnabled ? { manifest: true } : {}),
       ...(manifestEnabled && manifestTruncated ? { manifestTruncated: true } : {}),
+      ...(escalationLevel !== undefined ? { escalationLevel } : {}),
     },
   };
 
