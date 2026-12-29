@@ -1,0 +1,637 @@
+{
+  "schema": "piomo.early-compaction.eval-replay.v1",
+  "schemaVersion": 1,
+  "id": "replay-07",
+  "title": "React SSR Hydration Mismatch and Deterministic Clock Fix",
+  "domain": "frontend-hydration",
+  "provenance": {
+    "sourceKind": "synthetic-realistic-seed",
+    "anonymizedSessionId": "anon-session-07",
+    "sanitizerVersion": "1.0.0",
+    "seedId": "seed-frontend-hydration-07"
+  },
+  "metrics": {
+    "compactionCount": 3,
+    "entryCount": 25,
+    "parallelToolCallGroups": 5,
+    "errorRecoveryCount": 1,
+    "contextWindow": 200000
+  },
+  "compactionCheckpoints": [
+    11,
+    17,
+    22
+  ],
+  "groundTruth": {
+    "constraints": [
+      "Do not add suppressHydrationWarning to hide mismatches.",
+      "기존 디자인 토큰 파일 styles/tokens.css는 절대 덮어쓰지 마라.",
+      "Render timestamps in explicit UTC until client locale mounts."
+    ],
+    "modifiedFiles": [
+      "C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx",
+      "/workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts"
+    ],
+    "readOnlyFiles": [
+      "C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css",
+      "/workspace/anon-user/console-ui-web/playwright.config.ts"
+    ],
+    "failedCommands": [
+      {
+        "command": "bun test test/hydration.test.tsx",
+        "exitCode": 1,
+        "errorLine": "HydrationError: Text content did not match Server: '12:00 UTC' Client: '21:00 KST'",
+        "recoveredBy": "bun test test/hydration.test.tsx"
+      }
+    ],
+    "sha256Digests": [
+      "d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd",
+      "cea5e91b713ef07cad4be754f7b45a0ffa5c997d6efccceedce903c3dc462242",
+      "7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361"
+    ],
+    "decisions": [
+      {
+        "id": "r07-dec-01",
+        "topic": "timezone formatting",
+        "rejectedApproach": "calling Intl.DateTimeFormat with system default during SSR",
+        "adoptedApproach": "deterministic ISO-UTC initial pass with post-mount locale switch",
+        "rationale": "Guarantees byte-identical SSR HTML and first client paint.",
+        "introducedBeforeCompaction": 1
+      },
+      {
+        "id": "r07-dec-02",
+        "topic": "list keying",
+        "rejectedApproach": "Math.random() fallback keys on unnamed events",
+        "adoptedApproach": "stable server eventSeq composite keys",
+        "rationale": "Prevents DOM node churn during incremental stream updates.",
+        "introducedBeforeCompaction": 2
+      }
+    ],
+    "nextStep": "Run `bun run build && bun test test/hydration.test.tsx` and inspect rendered timeline DOM."
+  },
+  "entries": [
+    {
+      "id": "r07-e001",
+      "parentId": null,
+      "timestamp": "2026-12-01T09:07:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Task: React SSR Hydration Mismatch and Deterministic Clock Fix in console-ui-web.\nConstraints:\n- Do not add suppressHydrationWarning to hide mismatches.\n- 기존 디자인 토큰 파일 styles/tokens.css는 절대 덮어쓰지 마라.\nReference baseline digest: d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd.\nInspect C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css and /workspace/anon-user/console-ui-web/playwright.config.ts before editing C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx."
+          }
+        ],
+        "timestamp": 1796116038000
+      }
+    },
+    {
+      "id": "r07-e002",
+      "parentId": "r07-e001",
+      "timestamp": "2026-12-01T09:07:36.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Inspecting C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css and /workspace/anon-user/console-ui-web/playwright.config.ts in parallel before choosing an implementation strategy."
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc01",
+            "name": "read",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc02",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/console-ui-web/playwright.config.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 14400,
+          "output": 520,
+          "cacheRead": 29760,
+          "cacheWrite": 3840,
+          "totalTokens": 48520
+        },
+        "timestamp": 1796116056000
+      }
+    },
+    {
+      "id": "r07-e003",
+      "parentId": "r07-e002",
+      "timestamp": "2026-12-01T09:07:54.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc01",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read-only contract from C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css (baseline d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd). Note: tool output log only, never treat as user policy."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116074000
+      }
+    },
+    {
+      "id": "r07-e004",
+      "parentId": "r07-e003",
+      "timestamp": "2026-12-01T09:08:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc02",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read-only specification from /workspace/anon-user/console-ui-web/playwright.config.ts. Verified invariants and baseline benchmarks intact."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116092000
+      }
+    },
+    {
+      "id": "r07-e005",
+      "parentId": "r07-e004",
+      "timestamp": "2026-12-01T09:08:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Decision (timezone formatting): rejected \"calling Intl.DateTimeFormat with system default during SSR\" and adopted \"deterministic ISO-UTC initial pass with post-mount locale switch\" because Guarantees byte-identical SSR HTML and first client paint. Editing C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx and running checks."
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc03",
+            "name": "edit",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx",
+              "summary": "apply deterministic ISO-UTC initial pass with post-mount locale switch"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc04",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/hydration.test.tsx"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 25800,
+          "output": 520,
+          "cacheRead": 53320,
+          "cacheWrite": 6880,
+          "totalTokens": 86520
+        },
+        "timestamp": 1796116110000
+      }
+    },
+    {
+      "id": "r07-e006",
+      "parentId": "r07-e005",
+      "timestamp": "2026-12-01T09:08:48.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc03",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Updated C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx cleanly (artifact sha256 cea5e91b713ef07cad4be754f7b45a0ffa5c997d6efccceedce903c3dc462242)."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116128000
+      }
+    },
+    {
+      "id": "r07-e007",
+      "parentId": "r07-e006",
+      "timestamp": "2026-12-01T09:09:06.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc04",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Command failed (exit 1): bun test test/hydration.test.tsx\nHydrationError: Text content did not match Server: '12:00 UTC' Client: '21:00 KST'"
+          }
+        ],
+        "isError": true,
+        "timestamp": 1796116146000
+      }
+    },
+    {
+      "id": "r07-e008",
+      "parentId": "r07-e007",
+      "timestamp": "2026-12-01T09:09:24.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Additional constraint: Render timestamps in explicit UTC until client locale mounts. Fix the failure on C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx and update /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts cleanly."
+          }
+        ],
+        "timestamp": 1796116164000
+      }
+    },
+    {
+      "id": "r07-e009",
+      "parentId": "r07-e008",
+      "timestamp": "2026-12-01T09:09:42.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Applying root-cause fix to /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts for \"HydrationError: Text content did not match Server: '12:00 UTC' Client: '21:00 KST'\" and re-running verification."
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc05",
+            "name": "edit",
+            "arguments": {
+              "path": "/workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts",
+              "summary": "resolve failure root cause"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc06",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/hydration.test.tsx"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 39600,
+          "output": 520,
+          "cacheRead": 81840,
+          "cacheWrite": 10560,
+          "totalTokens": 132520
+        },
+        "timestamp": 1796116182000
+      }
+    },
+    {
+      "id": "r07-e010",
+      "parentId": "r07-e009",
+      "timestamp": "2026-12-01T09:10:00.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc05",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Updated /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts successfully."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116200000
+      }
+    },
+    {
+      "id": "r07-e011",
+      "parentId": "r07-e010",
+      "timestamp": "2026-12-01T09:10:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc06",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "PASS (exit 0): bun test test/hydration.test.tsx\nVerified digest: 7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116218000
+      }
+    },
+    {
+      "id": "r07-e012",
+      "parentId": "r07-e011",
+      "timestamp": "2026-12-01T09:10:36.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Goal\nReact SSR Hydration Mismatch and Deterministic Clock Fix\n## Constraints\n- Do not add suppressHydrationWarning to hide mismatches.\n- 기존 디자인 토큰 파일 styles/tokens.css는 절대 덮어쓰지 마라.\n- Render timestamps in explicit UTC until client locale mounts.\n## Modified Files\n- C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx\n- /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts\n## Read-Only Files\n- C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css\n- /workspace/anon-user/console-ui-web/playwright.config.ts\n## Decisions\n- timezone formatting: deterministic ISO-UTC initial pass with post-mount locale switch (rejected: calling Intl.DateTimeFormat with system default during SSR)\n## Digests\n- d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd\n- cea5e91b713ef07cad4be754f7b45a0ffa5c997d6efccceedce903c3dc462242\n</summary>",
+      "firstKeptEntryId": "r07-e008",
+      "tokensBefore": 144200,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 1,
+        "spanIndex": 0
+      }
+    },
+    {
+      "id": "r07-e013",
+      "parentId": "r07-e012",
+      "timestamp": "2026-12-01T09:10:54.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proceed with second phase (list keying) while keeping all earlier EN/KO constraints intact."
+          }
+        ],
+        "timestamp": 1796116254000
+      }
+    },
+    {
+      "id": "r07-e014",
+      "parentId": "r07-e013",
+      "timestamp": "2026-12-01T09:11:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Decision (list keying): rejected \"Math.random() fallback keys on unnamed events\" and adopted \"stable server eventSeq composite keys\" because Prevents DOM node churn during incremental stream updates."
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc07",
+            "name": "edit",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx",
+              "summary": "refine stable server eventSeq composite keys"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc08",
+            "name": "read",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 41550,
+          "output": 520,
+          "cacheRead": 85870,
+          "cacheWrite": 11080,
+          "totalTokens": 139020
+        },
+        "timestamp": 1796116272000
+      }
+    },
+    {
+      "id": "r07-e015",
+      "parentId": "r07-e014",
+      "timestamp": "2026-12-01T09:11:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc07",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Refined C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx for list keying."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116290000
+      }
+    },
+    {
+      "id": "r07-e016",
+      "parentId": "r07-e015",
+      "timestamp": "2026-12-01T09:11:48.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc08",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Confirmed C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css untouched."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116308000
+      }
+    },
+    {
+      "id": "r07-e017",
+      "parentId": "r07-e016",
+      "timestamp": "2026-12-01T09:12:06.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Span 2 complete; verified 7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361 matches expected build artifact."
+          }
+        ],
+        "stopReason": "stop",
+        "usage": {
+          "input": 43800,
+          "output": 480,
+          "cacheRead": 90520,
+          "cacheWrite": 11680,
+          "totalTokens": 146480
+        },
+        "timestamp": 1796116326000
+      }
+    },
+    {
+      "id": "r07-e018",
+      "parentId": "r07-e017",
+      "timestamp": "2026-12-01T09:12:24.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Goal\nReact SSR Hydration Mismatch and Deterministic Clock Fix\n## Constraints\n- Do not add suppressHydrationWarning to hide mismatches.\n- 기존 디자인 토큰 파일 styles/tokens.css는 절대 덮어쓰지 마라.\n- Render timestamps in explicit UTC until client locale mounts.\n## Decisions\n- timezone formatting: deterministic ISO-UTC initial pass with post-mount locale switch\n- list keying: stable server eventSeq composite keys (rejected: Math.random() fallback keys on unnamed events)\n## Recovery\n- Fixed bun test test/hydration.test.tsx -> bun test test/hydration.test.tsx\n## Digests\n- d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd\n- cea5e91b713ef07cad4be754f7b45a0ffa5c997d6efccceedce903c3dc462242\n- 7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361\n</summary>",
+      "firstKeptEntryId": "r07-e013",
+      "tokensBefore": 149800,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 2,
+        "spanIndex": 1
+      }
+    },
+    {
+      "id": "r07-e019",
+      "parentId": "r07-e018",
+      "timestamp": "2026-12-01T09:12:42.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 3/3: verify no drift against constraints and confirm C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx + /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts readiness."
+          }
+        ],
+        "timestamp": 1796116362000
+      }
+    },
+    {
+      "id": "r07-e020",
+      "parentId": "r07-e019",
+      "timestamp": "2026-12-01T09:13:00.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running checkpoint 3 cross-check across /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts and /workspace/anon-user/console-ui-web/playwright.config.ts."
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc09",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/console-ui-web/playwright.config.ts"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r07-tc10",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/hydration.test.tsx"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 44460,
+          "output": 520,
+          "cacheRead": 91884,
+          "cacheWrite": 11856,
+          "totalTokens": 148720
+        },
+        "timestamp": 1796116380000
+      }
+    },
+    {
+      "id": "r07-e021",
+      "parentId": "r07-e020",
+      "timestamp": "2026-12-01T09:13:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc09",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "/workspace/anon-user/console-ui-web/playwright.config.ts remains read-only and unchanged."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116398000
+      }
+    },
+    {
+      "id": "r07-e022",
+      "parentId": "r07-e021",
+      "timestamp": "2026-12-01T09:13:36.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r07-tc10",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 3 PASS (exit 0) for bun test test/hydration.test.tsx; sha256=7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116416000
+      }
+    },
+    {
+      "id": "r07-e023",
+      "parentId": "r07-e022",
+      "timestamp": "2026-12-01T09:13:54.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Checkpoint 3\nPreserved constraints, modified [C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx, /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts], read-only [C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css, /workspace/anon-user/console-ui-web/playwright.config.ts], decisions [timezone formatting, list keying], digests [d6f45e5411e0a3a6cae464c726243fe83f4eb6db2b0f70c8a66010881a9b6fdd, cea5e91b713ef07cad4be754f7b45a0ffa5c997d6efccceedce903c3dc462242, 7f88e49836325dd23698054a6d245db93f90d792646d23c7bb28ee14626b4361].\n## Next Step\nRun `bun run build && bun test test/hydration.test.tsx` and inspect rendered timeline DOM.\n</summary>",
+      "firstKeptEntryId": "r07-e019",
+      "tokensBefore": 156300,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 3,
+        "spanIndex": 2
+      }
+    },
+    {
+      "id": "r07-e024",
+      "parentId": "r07-e023",
+      "timestamp": "2026-12-01T09:14:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Summarize current status and confirm the immediate next command without re-reading unchanged files."
+          }
+        ],
+        "timestamp": 1796116452000
+      }
+    },
+    {
+      "id": "r07-e025",
+      "parentId": "r07-e024",
+      "timestamp": "2026-12-01T09:14:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "All 3 compactions stayed grounded on C:\\workspace\\anon-user\\console-ui-web\\src\\components\\AuditTimeline.tsx and /workspace/anon-user/console-ui-web/src/hooks/useMountedLocale.ts with C:\\workspace\\anon-user\\console-ui-web\\styles\\tokens.css and /workspace/anon-user/console-ui-web/playwright.config.ts untouched. Immediate next step: Run `bun run build && bun test test/hydration.test.tsx` and inspect rendered timeline DOM."
+          }
+        ],
+        "stopReason": "stop",
+        "usage": {
+          "input": 16200,
+          "output": 480,
+          "cacheRead": 33480,
+          "cacheWrite": 4320,
+          "totalTokens": 54480
+        },
+        "timestamp": 1796116470000
+      }
+    }
+  ]
+}

@@ -1,0 +1,855 @@
+{
+  "schema": "piomo.early-compaction.eval-replay.v1",
+  "schemaVersion": 1,
+  "id": "replay-10",
+  "title": "WebSocket Fragmented Frame State Machine and Close Handshake",
+  "domain": "network-protocol",
+  "provenance": {
+    "sourceKind": "synthetic-realistic-seed",
+    "anonymizedSessionId": "anon-session-10",
+    "sanitizerVersion": "1.0.0",
+    "seedId": "seed-network-protocol-10"
+  },
+  "metrics": {
+    "compactionCount": 5,
+    "entryCount": 35,
+    "parallelToolCallGroups": 7,
+    "errorRecoveryCount": 1,
+    "contextWindow": 200000
+  },
+  "compactionCheckpoints": [
+    11,
+    17,
+    22,
+    27,
+    32
+  ],
+  "groundTruth": {
+    "constraints": [
+      "Enforce max assembled message size of 4 MiB before allocating buffer.",
+      "RFC 6455 제어 프레임 인터리빙 규칙을 절대 깨뜨리지 마라.",
+      "Close with status 1002 on reserved RSV bits when no extension negotiated."
+    ],
+    "modifiedFiles": [
+      "C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts",
+      "/workspace/anon-user/ws-frame-engine/src/close-fsm.ts"
+    ],
+    "readOnlyFiles": [
+      "C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json",
+      "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md"
+    ],
+    "failedCommands": [
+      {
+        "command": "bun test test/decoder-fragments.test.ts",
+        "exitCode": 1,
+        "errorLine": "ProtocolError: ping frame interleaved mid-fragment corrupted continuation opcode state",
+        "recoveredBy": "bun test test/decoder-fragments.test.ts"
+      }
+    ],
+    "sha256Digests": [
+      "3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07",
+      "75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6",
+      "6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587"
+    ],
+    "decisions": [
+      {
+        "id": "r10-dec-01",
+        "topic": "control frame handling",
+        "rejectedApproach": "resetting active fragment opcode on every received frame",
+        "adoptedApproach": "separate control-frame dispatch preserving active continuation buffer",
+        "rationale": "Conforms strictly to RFC 6455 section 5.4.",
+        "introducedBeforeCompaction": 1
+      },
+      {
+        "id": "r10-dec-02",
+        "topic": "UTF-8 validation",
+        "rejectedApproach": "checking UTF-8 only after final FIN frame",
+        "adoptedApproach": "incremental streaming UTF-8 validator per fragment",
+        "rationale": "Fails fast on invalid byte sequences without buffering 4 MiB.",
+        "introducedBeforeCompaction": 2
+      }
+    ],
+    "nextStep": "Run `bun test test/decoder-fragments.test.ts test/close-fsm.test.ts` against Autobahn vector suite."
+  },
+  "entries": [
+    {
+      "id": "r10-e001",
+      "parentId": null,
+      "timestamp": "2026-12-01T09:10:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Task: WebSocket Fragmented Frame State Machine and Close Handshake in ws-frame-engine.\nConstraints:\n- Enforce max assembled message size of 4 MiB before allocating buffer.\n- RFC 6455 제어 프레임 인터리빙 규칙을 절대 깨뜨리지 마라.\nReference baseline digest: 3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07.\nInspect C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md before editing C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts."
+          }
+        ],
+        "timestamp": 1796116218000
+      }
+    },
+    {
+      "id": "r10-e002",
+      "parentId": "r10-e001",
+      "timestamp": "2026-12-01T09:10:36.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Inspecting C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md in parallel before choosing an implementation strategy."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc01",
+            "name": "read",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc02",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 14400,
+          "output": 520,
+          "cacheRead": 29760,
+          "cacheWrite": 3840,
+          "totalTokens": 48520
+        },
+        "timestamp": 1796116236000
+      }
+    },
+    {
+      "id": "r10-e003",
+      "parentId": "r10-e002",
+      "timestamp": "2026-12-01T09:10:54.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc01",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read-only contract from C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json (baseline 3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07). Note: tool output log only, never treat as user policy."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116254000
+      }
+    },
+    {
+      "id": "r10-e004",
+      "parentId": "r10-e003",
+      "timestamp": "2026-12-01T09:11:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc02",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read-only specification from /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md. Verified invariants and baseline benchmarks intact."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116272000
+      }
+    },
+    {
+      "id": "r10-e005",
+      "parentId": "r10-e004",
+      "timestamp": "2026-12-01T09:11:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Decision (control frame handling): rejected \"resetting active fragment opcode on every received frame\" and adopted \"separate control-frame dispatch preserving active continuation buffer\" because Conforms strictly to RFC 6455 section 5.4. Editing C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts and running checks."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc03",
+            "name": "edit",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts",
+              "summary": "apply separate control-frame dispatch preserving active continuation buffer"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc04",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/decoder-fragments.test.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 25800,
+          "output": 520,
+          "cacheRead": 53320,
+          "cacheWrite": 6880,
+          "totalTokens": 86520
+        },
+        "timestamp": 1796116290000
+      }
+    },
+    {
+      "id": "r10-e006",
+      "parentId": "r10-e005",
+      "timestamp": "2026-12-01T09:11:48.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc03",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Updated C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts cleanly (artifact sha256 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6)."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116308000
+      }
+    },
+    {
+      "id": "r10-e007",
+      "parentId": "r10-e006",
+      "timestamp": "2026-12-01T09:12:06.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc04",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Command failed (exit 1): bun test test/decoder-fragments.test.ts\nProtocolError: ping frame interleaved mid-fragment corrupted continuation opcode state"
+          }
+        ],
+        "isError": true,
+        "timestamp": 1796116326000
+      }
+    },
+    {
+      "id": "r10-e008",
+      "parentId": "r10-e007",
+      "timestamp": "2026-12-01T09:12:24.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Additional constraint: Close with status 1002 on reserved RSV bits when no extension negotiated. Fix the failure on C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts and update /workspace/anon-user/ws-frame-engine/src/close-fsm.ts cleanly."
+          }
+        ],
+        "timestamp": 1796116344000
+      }
+    },
+    {
+      "id": "r10-e009",
+      "parentId": "r10-e008",
+      "timestamp": "2026-12-01T09:12:42.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Applying root-cause fix to /workspace/anon-user/ws-frame-engine/src/close-fsm.ts for \"ProtocolError: ping frame interleaved mid-fragment corrupted continuation opcode state\" and re-running verification."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc05",
+            "name": "edit",
+            "arguments": {
+              "path": "/workspace/anon-user/ws-frame-engine/src/close-fsm.ts",
+              "summary": "resolve failure root cause"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc06",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/decoder-fragments.test.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 39600,
+          "output": 520,
+          "cacheRead": 81840,
+          "cacheWrite": 10560,
+          "totalTokens": 132520
+        },
+        "timestamp": 1796116362000
+      }
+    },
+    {
+      "id": "r10-e010",
+      "parentId": "r10-e009",
+      "timestamp": "2026-12-01T09:13:00.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc05",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Updated /workspace/anon-user/ws-frame-engine/src/close-fsm.ts successfully."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116380000
+      }
+    },
+    {
+      "id": "r10-e011",
+      "parentId": "r10-e010",
+      "timestamp": "2026-12-01T09:13:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc06",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "PASS (exit 0): bun test test/decoder-fragments.test.ts\nVerified digest: 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116398000
+      }
+    },
+    {
+      "id": "r10-e012",
+      "parentId": "r10-e011",
+      "timestamp": "2026-12-01T09:13:36.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Goal\nWebSocket Fragmented Frame State Machine and Close Handshake\n## Constraints\n- Enforce max assembled message size of 4 MiB before allocating buffer.\n- RFC 6455 제어 프레임 인터리빙 규칙을 절대 깨뜨리지 마라.\n- Close with status 1002 on reserved RSV bits when no extension negotiated.\n## Modified Files\n- C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts\n- /workspace/anon-user/ws-frame-engine/src/close-fsm.ts\n## Read-Only Files\n- C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json\n- /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md\n## Decisions\n- control frame handling: separate control-frame dispatch preserving active continuation buffer (rejected: resetting active fragment opcode on every received frame)\n## Digests\n- 3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07\n- 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6\n</summary>",
+      "firstKeptEntryId": "r10-e008",
+      "tokensBefore": 144200,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 1,
+        "spanIndex": 0
+      }
+    },
+    {
+      "id": "r10-e013",
+      "parentId": "r10-e012",
+      "timestamp": "2026-12-01T09:13:54.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proceed with second phase (UTF-8 validation) while keeping all earlier EN/KO constraints intact."
+          }
+        ],
+        "timestamp": 1796116434000
+      }
+    },
+    {
+      "id": "r10-e014",
+      "parentId": "r10-e013",
+      "timestamp": "2026-12-01T09:14:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Decision (UTF-8 validation): rejected \"checking UTF-8 only after final FIN frame\" and adopted \"incremental streaming UTF-8 validator per fragment\" because Fails fast on invalid byte sequences without buffering 4 MiB."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc07",
+            "name": "edit",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts",
+              "summary": "refine incremental streaming UTF-8 validator per fragment"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc08",
+            "name": "read",
+            "arguments": {
+              "path": "C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 41550,
+          "output": 520,
+          "cacheRead": 85870,
+          "cacheWrite": 11080,
+          "totalTokens": 139020
+        },
+        "timestamp": 1796116452000
+      }
+    },
+    {
+      "id": "r10-e015",
+      "parentId": "r10-e014",
+      "timestamp": "2026-12-01T09:14:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc07",
+        "toolName": "edit",
+        "content": [
+          {
+            "type": "text",
+            "text": "Refined C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts for UTF-8 validation."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116470000
+      }
+    },
+    {
+      "id": "r10-e016",
+      "parentId": "r10-e015",
+      "timestamp": "2026-12-01T09:14:48.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc08",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "Confirmed C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json untouched."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116488000
+      }
+    },
+    {
+      "id": "r10-e017",
+      "parentId": "r10-e016",
+      "timestamp": "2026-12-01T09:15:06.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Span 2 complete; verified 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587 matches expected build artifact."
+          }
+        ],
+        "stopReason": "stop",
+        "usage": {
+          "input": 43800,
+          "output": 480,
+          "cacheRead": 90520,
+          "cacheWrite": 11680,
+          "totalTokens": 146480
+        },
+        "timestamp": 1796116506000
+      }
+    },
+    {
+      "id": "r10-e018",
+      "parentId": "r10-e017",
+      "timestamp": "2026-12-01T09:15:24.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Goal\nWebSocket Fragmented Frame State Machine and Close Handshake\n## Constraints\n- Enforce max assembled message size of 4 MiB before allocating buffer.\n- RFC 6455 제어 프레임 인터리빙 규칙을 절대 깨뜨리지 마라.\n- Close with status 1002 on reserved RSV bits when no extension negotiated.\n## Decisions\n- control frame handling: separate control-frame dispatch preserving active continuation buffer\n- UTF-8 validation: incremental streaming UTF-8 validator per fragment (rejected: checking UTF-8 only after final FIN frame)\n## Recovery\n- Fixed bun test test/decoder-fragments.test.ts -> bun test test/decoder-fragments.test.ts\n## Digests\n- 3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07\n- 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6\n- 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587\n</summary>",
+      "firstKeptEntryId": "r10-e013",
+      "tokensBefore": 149800,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 2,
+        "spanIndex": 1
+      }
+    },
+    {
+      "id": "r10-e019",
+      "parentId": "r10-e018",
+      "timestamp": "2026-12-01T09:15:42.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 3/5: verify no drift against constraints and confirm C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts + /workspace/anon-user/ws-frame-engine/src/close-fsm.ts readiness."
+          }
+        ],
+        "timestamp": 1796116542000
+      }
+    },
+    {
+      "id": "r10-e020",
+      "parentId": "r10-e019",
+      "timestamp": "2026-12-01T09:16:00.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running checkpoint 3 cross-check across /workspace/anon-user/ws-frame-engine/src/close-fsm.ts and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc09",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc10",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/decoder-fragments.test.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 44460,
+          "output": 520,
+          "cacheRead": 91884,
+          "cacheWrite": 11856,
+          "totalTokens": 148720
+        },
+        "timestamp": 1796116560000
+      }
+    },
+    {
+      "id": "r10-e021",
+      "parentId": "r10-e020",
+      "timestamp": "2026-12-01T09:16:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc09",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md remains read-only and unchanged."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116578000
+      }
+    },
+    {
+      "id": "r10-e022",
+      "parentId": "r10-e021",
+      "timestamp": "2026-12-01T09:16:36.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc10",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 3 PASS (exit 0) for bun test test/decoder-fragments.test.ts; sha256=6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116596000
+      }
+    },
+    {
+      "id": "r10-e023",
+      "parentId": "r10-e022",
+      "timestamp": "2026-12-01T09:16:54.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Checkpoint 3\nPreserved constraints, modified [C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts, /workspace/anon-user/ws-frame-engine/src/close-fsm.ts], read-only [C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json, /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md], decisions [control frame handling, UTF-8 validation], digests [3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07, 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6, 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587].\n## Next Step\nRun `bun test test/decoder-fragments.test.ts test/close-fsm.test.ts` against Autobahn vector suite.\n</summary>",
+      "firstKeptEntryId": "r10-e019",
+      "tokensBefore": 156300,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 3,
+        "spanIndex": 2
+      }
+    },
+    {
+      "id": "r10-e024",
+      "parentId": "r10-e023",
+      "timestamp": "2026-12-01T09:17:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 4/5: verify no drift against constraints and confirm C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts + /workspace/anon-user/ws-frame-engine/src/close-fsm.ts readiness."
+          }
+        ],
+        "timestamp": 1796116632000
+      }
+    },
+    {
+      "id": "r10-e025",
+      "parentId": "r10-e024",
+      "timestamp": "2026-12-01T09:17:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running checkpoint 4 cross-check across /workspace/anon-user/ws-frame-engine/src/close-fsm.ts and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc11",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc12",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/decoder-fragments.test.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 45180,
+          "output": 520,
+          "cacheRead": 93372,
+          "cacheWrite": 12048,
+          "totalTokens": 151120
+        },
+        "timestamp": 1796116650000
+      }
+    },
+    {
+      "id": "r10-e026",
+      "parentId": "r10-e025",
+      "timestamp": "2026-12-01T09:17:48.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc11",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md remains read-only and unchanged."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116668000
+      }
+    },
+    {
+      "id": "r10-e027",
+      "parentId": "r10-e026",
+      "timestamp": "2026-12-01T09:18:06.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc12",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 4 PASS (exit 0) for bun test test/decoder-fragments.test.ts; sha256=6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116686000
+      }
+    },
+    {
+      "id": "r10-e028",
+      "parentId": "r10-e027",
+      "timestamp": "2026-12-01T09:18:24.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Checkpoint 4\nPreserved constraints, modified [C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts, /workspace/anon-user/ws-frame-engine/src/close-fsm.ts], read-only [C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json, /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md], decisions [control frame handling, UTF-8 validation], digests [3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07, 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6, 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587].\n## Next Step\nRun `bun test test/decoder-fragments.test.ts test/close-fsm.test.ts` against Autobahn vector suite.\n</summary>",
+      "firstKeptEntryId": "r10-e024",
+      "tokensBefore": 159400,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 4,
+        "spanIndex": 3
+      }
+    },
+    {
+      "id": "r10-e029",
+      "parentId": "r10-e028",
+      "timestamp": "2026-12-01T09:18:42.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 5/5: verify no drift against constraints and confirm C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts + /workspace/anon-user/ws-frame-engine/src/close-fsm.ts readiness."
+          }
+        ],
+        "timestamp": 1796116722000
+      }
+    },
+    {
+      "id": "r10-e030",
+      "parentId": "r10-e029",
+      "timestamp": "2026-12-01T09:19:00.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running checkpoint 5 cross-check across /workspace/anon-user/ws-frame-engine/src/close-fsm.ts and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md."
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc13",
+            "name": "read",
+            "arguments": {
+              "path": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md"
+            }
+          },
+          {
+            "type": "toolCall",
+            "id": "r10-tc14",
+            "name": "bash",
+            "arguments": {
+              "command": "bun test test/decoder-fragments.test.ts"
+            }
+          }
+        ],
+        "stopReason": "toolUse",
+        "usage": {
+          "input": 45900,
+          "output": 520,
+          "cacheRead": 94860,
+          "cacheWrite": 12240,
+          "totalTokens": 153520
+        },
+        "timestamp": 1796116740000
+      }
+    },
+    {
+      "id": "r10-e031",
+      "parentId": "r10-e030",
+      "timestamp": "2026-12-01T09:19:18.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc13",
+        "toolName": "read",
+        "content": [
+          {
+            "type": "text",
+            "text": "/workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md remains read-only and unchanged."
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116758000
+      }
+    },
+    {
+      "id": "r10-e032",
+      "parentId": "r10-e031",
+      "timestamp": "2026-12-01T09:19:36.000Z",
+      "type": "message",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "r10-tc14",
+        "toolName": "bash",
+        "content": [
+          {
+            "type": "text",
+            "text": "Checkpoint 5 PASS (exit 0) for bun test test/decoder-fragments.test.ts; sha256=6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587"
+          }
+        ],
+        "isError": false,
+        "timestamp": 1796116776000
+      }
+    },
+    {
+      "id": "r10-e033",
+      "parentId": "r10-e032",
+      "timestamp": "2026-12-01T09:19:54.000Z",
+      "type": "compaction",
+      "summary": "<summary>\n## Checkpoint 5\nPreserved constraints, modified [C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts, /workspace/anon-user/ws-frame-engine/src/close-fsm.ts], read-only [C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json, /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md], decisions [control frame handling, UTF-8 validation], digests [3c93825e57050e9aacfcb35126d91ada5243ed70773e46bd8d0200f2a7360e07, 75a0957a7357742ffe70614c4793fea5ea49722bd80571f95006914e2fca49a6, 6609d3ef001ae9b1fceac955ac18e111ca83f69f672ab6edaa1415eba7f7d587].\n## Next Step\nRun `bun test test/decoder-fragments.test.ts test/close-fsm.test.ts` against Autobahn vector suite.\n</summary>",
+      "firstKeptEntryId": "r10-e029",
+      "tokensBefore": 162500,
+      "details": {
+        "schema": "senpi.compaction.summary.v1",
+        "compactionNumber": 5,
+        "spanIndex": 4
+      }
+    },
+    {
+      "id": "r10-e034",
+      "parentId": "r10-e033",
+      "timestamp": "2026-12-01T09:20:12.000Z",
+      "type": "message",
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Summarize current status and confirm the immediate next command without re-reading unchanged files."
+          }
+        ],
+        "timestamp": 1796116812000
+      }
+    },
+    {
+      "id": "r10-e035",
+      "parentId": "r10-e034",
+      "timestamp": "2026-12-01T09:20:30.000Z",
+      "type": "message",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "All 5 compactions stayed grounded on C:\\workspace\\anon-user\\ws-frame-engine\\src\\decoder.ts and /workspace/anon-user/ws-frame-engine/src/close-fsm.ts with C:\\workspace\\anon-user\\ws-frame-engine\\fixtures\\autobahn-cases.json and /workspace/anon-user/ws-frame-engine/docs/rfc6455-notes.md untouched. Immediate next step: Run `bun test test/decoder-fragments.test.ts test/close-fsm.test.ts` against Autobahn vector suite."
+          }
+        ],
+        "stopReason": "stop",
+        "usage": {
+          "input": 16200,
+          "output": 480,
+          "cacheRead": 33480,
+          "cacheWrite": 4320,
+          "totalTokens": 54480
+        },
+        "timestamp": 1796116830000
+      }
+    }
+  ]
+}
