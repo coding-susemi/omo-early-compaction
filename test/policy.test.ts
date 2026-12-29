@@ -619,4 +619,39 @@ describe("nextJobKind", () => {
       nextJobKind({ hasCompactionEntry: true, mode: "notes", summaryTokens: 0, notesBlocks: 2, config }),
     ).toBe("rewrite-consolidate");
   });
+
+  test("cliff mode returns rewrite-first once and cliff-leaf thereafter, never consolidating", () => {
+    expect(
+      nextJobKind({ hasCompactionEntry: false, mode: "cliff", summaryTokens: 0, notesBlocks: 0 }),
+    ).toBe("rewrite-first");
+    expect(
+      nextJobKind({ hasCompactionEntry: true, mode: "cliff", summaryTokens: 50_000, notesBlocks: 99 }),
+    ).toBe("cliff-leaf");
+  });
+
+  test("warm-boundary deferral holds boundary apply while warm inside maxDeferMs only", () => {
+    const base = {
+      contextTokens: 100_000,
+      contextWindow: 200_000,
+      jobReady: true,
+      tokensAppendedAfterCut: 0,
+      effectiveKeepRecentTokens: 10_000,
+      anchorValid: true,
+      fingerprintValid: true,
+      estimatedTokensAfter: 40_000,
+      idle: true,
+      hasPendingMessages: false,
+      compacting: false,
+      site: "agent_settled" as const,
+      now: 1_000,
+      permission: { lastPromptAt: 100, lastAgentSettledAt: 900, lastDraftAt: null },
+      cache: "warm" as const,
+      runEnd: { aborted: false, willRetry: false },
+      lastAssistantStopReason: "stop",
+      growthSinceAppliedTokens: 50_000,
+    };
+    expect(applyDecision({ ...base, deferBoundaryWhileWarm: true, cacheRemainingWarmMs: 60_000, warmBoundaryMaxDeferMs: 360_000 })).toBe("none");
+    expect(applyDecision({ ...base, deferBoundaryWhileWarm: true, cacheRemainingWarmMs: 600_000, warmBoundaryMaxDeferMs: 360_000 })).toBe("boundary");
+    expect(applyDecision({ ...base, deferBoundaryWhileWarm: false, cacheRemainingWarmMs: 60_000, warmBoundaryMaxDeferMs: 360_000 })).toBe("boundary");
+  });
 });

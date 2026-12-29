@@ -215,8 +215,15 @@ describe("Anthropic prompt-cache TTL", () => {
 
     tracker.observeRequest({ payload: LONG_PAYLOAD, model: openai });
     tracker.observeResponse();
+    expect(tracker.state(openai)).toBe("warm");
+    expect(tracker.remainingWarmMs(openai)).toBeGreaterThan(0);
     clock.set(10 * ANTHROPIC_LONG_CACHE_TTL_SECONDS * 1000);
-    expect(tracker.state(openai)).toBe("unknown");
+    expect(tracker.state(openai)).toBe("cold");
+    expect(tracker.remainingWarmMs(openai)).toBe(0);
+
+    const unknownModel = { provider: "unknown-co", api: "custom-api" };
+    expect(tracker.state(unknownModel)).toBe("unknown");
+    expect(tracker.remainingWarmMs(unknownModel)).toBeNull();
     expect(tracker.state(undefined)).toBe("unknown");
   });
 });

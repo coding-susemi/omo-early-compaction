@@ -460,6 +460,10 @@ export interface ApplyDecisionInput {
   lastAssistantStopReason?: string | null;
   /** Growth since the last applied compaction, mod or builtin. */
   growthSinceAppliedTokens: number;
+  /** Optional Phase 4 cache-aware boundary deferral hints. */
+  cacheRemainingWarmMs?: number | null;
+  deferBoundaryWhileWarm?: boolean;
+  warmBoundaryMaxDeferMs?: number;
   config?: PolicyConfig;
 }
 
@@ -563,6 +567,15 @@ export function applyDecision(input: ApplyDecisionInput): ApplyRoute {
   if (runEndedNormally) {
     const boundaryFloor = Math.max(config.boundaryGrowthMinTokens, config.boundaryGrowthRatio * window);
     if (input.growthSinceAppliedTokens >= boundaryFloor) {
+      if (
+        input.deferBoundaryWhileWarm === true &&
+        input.cache === "warm" &&
+        typeof input.cacheRemainingWarmMs === "number" &&
+        input.cacheRemainingWarmMs > 0 &&
+        input.cacheRemainingWarmMs <= (input.warmBoundaryMaxDeferMs ?? 360_000)
+      ) {
+        return "none";
+      }
       return "boundary";
     }
   }
@@ -574,8 +587,8 @@ export function applyDecision(input: ApplyDecisionInput): ApplyRoute {
 // Next job kind
 // ---------------------------------------------------------------------------
 
-export type CompactionMode = "notes" | "notes+manifest" | "rewrite";
-export type JobKind = "rewrite-first" | "rewrite-consolidate" | "rewrite" | "notes";
+export type CompactionMode = "notes" | "notes+manifest" | "rewrite" | "cliff";
+export type JobKind = "rewrite-first" | "rewrite-consolidate" | "rewrite" | "notes" | "cliff-leaf";
 
 /** True for notes-based modes (`notes` and `notes+manifest`). */
 export function isNotesMode(mode: CompactionMode): boolean {
@@ -600,6 +613,9 @@ export function nextJobKind(input: NextJobKindInput): JobKind {
   const config = input.config ?? DEFAULTS;
   if (!input.hasCompactionEntry) {
     return "rewrite-first";
+  }
+  if (input.mode === "cliff") {
+    return "cliff-leaf";
   }
   if (
     isNotesMode(input.mode) &&

@@ -32,6 +32,12 @@
  * rules can be tested without a real clock or provider.
  */
 
+import {
+  PROMPT_CACHE_TTL_LONG_SECONDS,
+  PROMPT_CACHE_TTL_OPENAI_EXTENDED_SECONDS,
+  PROMPT_CACHE_TTL_SHORT_SECONDS,
+} from "@earendil-works/pi-ai";
+
 export type CacheState = "cold" | "warm" | "unknown";
 
 /**
@@ -93,7 +99,7 @@ export interface CacheStateOptions {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-type ProviderKind = "anthropic" | "local" | "other";
+type ProviderKind = "local" | "anthropic" | "openai" | "gemini" | "other";
 
 interface LocalSlot {
   readonly id: string | number;
@@ -136,10 +142,32 @@ function originOf(baseUrl: string | undefined): string | undefined {
 function modelKind(model: CacheModelLike | undefined): ProviderKind {
   if (model === undefined) return "other";
   // A local endpoint wins over the API shape: its cache is owned by the slot,
-  // not by the Anthropic prompt-cache contract.
+  // not by cloud prompt-cache TTL contracts.
   if (isLocalBaseUrl(model.baseUrl)) return "local";
-  if (model.api === "anthropic-messages" || model.provider === "anthropic") {
+  if (
+    model.api === "anthropic-messages" ||
+    model.api === "claude-sdk-oauth" ||
+    model.api === "bedrock-converse-stream" ||
+    model.provider === "anthropic"
+  ) {
     return "anthropic";
+  }
+  if (
+    model.api === "openai-responses" ||
+    model.api === "openai-completions" ||
+    model.api === "azure-openai-responses" ||
+    model.provider === "openai"
+  ) {
+    return "openai";
+  }
+  if (
+    model.api === "google-generative-ai" ||
+    model.api === "google-gemini-cli" ||
+    model.api === "google-vertex" ||
+    model.provider === "google" ||
+    model.provider === "dori-google"
+  ) {
+    return "gemini";
   }
   return "other";
 }
@@ -309,21 +337,49 @@ export class CacheStateTracker {
    * returns the latest `/slots` result, so callers must run `baselineLocal` at
    * `agent_settled` and `probeLocal` from the input handler and idle timer.
    */
+  #ttlMsFor(model: CacheModelLike | undefined): number | null {
+    const kind = modelKind(model);
+    if (kind === "anthropic") {
+      const base = this.#anthropicTtlSeconds === 3600 ? PROMPT_CACHE_TTL_LONG_SECONDS : PROMPT_CACHE_TTL_SHORT_SECONDS;
+      return base * 1000;
+    }
+    if (kind === "openai") {
+      return (model?.cacheRetention === "long" ? PROMPT_CACHE_TTL_OPENAI_EXTENDED_SECONDS : PROMPT_CACHE_TTL_SHORT_SECONDS) * 1000;
+    }
+    if (kind === "gemini") {
+      return PROMPT_CACHE_TTL_SHORT_SECONDS * 1000;
+    }
+    return null;
+  }
+
+  remainingWarmMs(model: CacheModelLike | undefined, query: CacheStateQuery = {}): number | null {
+    const kind = modelKind(model);
+    if (kind === "local" || kind === "other") return null;
+    if (model?.cacheRetention === "none") return 0;
+    const last = this.#lastResponseAtMs;
+    const ttlMs = this.#ttlMsFor(model);
+    if (last === undefined || ttlMs === null) return null;
+    const remaining = ttlMs + CACHE_EXPIRY_GRACE_MS - (this.#now() - last);
+    if (remaining > 0) return remaining;
+    const keepAliveEnabled = query.keepAliveEnabled ?? this.#keepAliveEnabled;
+    if (keepAliveEnabled && !this.#keepAlivePingObserved) return null;
+    return 0;
+  }
+
   state(
     model: CacheModelLike | undefined,
     query: CacheStateQuery = {},
   ): CacheState {
     const kind = modelKind(model);
     if (kind === "local") return this.#localState;
-    if (kind !== "anthropic") return "unknown";
+    if (kind === "other") return "unknown";
 
-    // No cache at all: every request re-reads the prompt.
     if (model?.cacheRetention === "none") return "cold";
 
     const lastResponseAtMs = this.#lastResponseAtMs;
-    if (lastResponseAtMs === undefined) return "unknown";
+    const ttlMs = this.#ttlMsFor(model);
+    if (lastResponseAtMs === undefined || ttlMs === null) return "unknown";
 
-    const ttlMs = this.#anthropicTtlSeconds * 1000;
     const elapsedMs = this.#now() - lastResponseAtMs;
     if (elapsedMs < ttlMs + CACHE_EXPIRY_GRACE_MS) return "warm";
 
