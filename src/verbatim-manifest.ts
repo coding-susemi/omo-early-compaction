@@ -104,6 +104,13 @@ const SECRET_REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
     /\b(?:SENPI|OMO|OPENAI|ANTHROPIC|GOOGLE|GEMINI)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*[^\s]+/gi,
     "[REDACTED:env_secret]",
   ],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:jwt]"],
+  [/\bgh[ousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED:github_token]"],
+  [/\bnpm_[A-Za-z0-9]{20,}\b/g, "[REDACTED:npm_token]"],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[REDACTED:uri_creds]@"],
+  [/\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/gi, "Basic [REDACTED:basic_auth]"],
+  [/\bAWS_SECRET_ACCESS_KEY\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]{16,}/gi, "AWS_SECRET_ACCESS_KEY=[REDACTED:aws_secret]"],
+  [/\baws_secret_access_key\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]{16,}/g, "aws_secret_access_key=[REDACTED:aws_secret]"],
 ];
 
 const SECRET_DETECTORS: ReadonlyArray<RegExp> = [
@@ -116,9 +123,15 @@ const SECRET_DETECTORS: ReadonlyArray<RegExp> = [
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/i,
+  /\bBearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/-]{16,}=*/i,
   /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password)\b\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]{6,}/i,
-  /\b(?:SENPI|OMO|OPENAI|ANTHROPIC|GOOGLE|GEMINI)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*[^\s]+/i,
+  /\b(?:SENPI|OMO|OPENAI|ANTHROPIC|GOOGLE|GEMINI)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*(?!\[REDACTED)[^\s]+/i,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  /\bgh[ousr]_[A-Za-z0-9]{20,}\b/,
+  /\bnpm_[A-Za-z0-9]{20,}\b/,
+  /\b[a-z][a-z0-9+.-]*:\/\/(?!\[REDACTED)[^/\s:@]+:[^/\s@]+@/i,
+  /\bBasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}\b/i,
+  /\bAWS_SECRET_ACCESS_KEY\s*[:=]\s*["']?(?!\[REDACTED)[^\s"',;]{16,}/i,
 ];
 
 function sha256Text(text: string): string {
@@ -750,10 +763,12 @@ export function formatVerbatimManifest(
  */
 export function stripFormattedManifest(summary: string | undefined): string {
   if (!summary) return "";
-  const marker = `\n\n${MANIFEST_HEADING}\n`;
-  const idx = summary.indexOf(marker);
-  if (idx >= 0) return summary.slice(0, idx);
-  if (summary.startsWith(`${MANIFEST_HEADING}\n`)) return "";
+  for (const heading of [`## ${MANIFEST_HEADING}`, MANIFEST_HEADING]) {
+    const marker = `\n\n${heading}\n`;
+    const idx = summary.indexOf(marker);
+    if (idx >= 0) return summary.slice(0, idx);
+    if (summary.startsWith(`${heading}\n`)) return "";
+  }
   return summary;
 }
 
