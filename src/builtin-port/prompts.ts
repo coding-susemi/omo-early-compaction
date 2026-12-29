@@ -1,13 +1,13 @@
 /**
  * Port of the builtin compaction prompts, with explicit mod-side family routing.
  *
- * Source: Senpi 2026.12.13, dist/bundle/chunks/chunk-B5WEUWZO.js.
+ * Source: Senpi 2026.12.16-7, dist/bundle/chunks/chunk-BWCKBD6D.js.
  * The bundled caller omits the family, so the builtin uses Claude-family text.
  * The mod also retains explicit GPT routing for configured models.
  */
 
 export const PROMPTS_SOURCE_SHA256 =
-  "c84dca8825b7a04cf04767aac638cfc165978dfa902e533b8602028f9d2c5f09";
+  "578154e7661db97a0bf6f13c49adffcf77068433134ec10d74a6ab12ac91f491";
 
 /** The two prompt families accepted by the builtin prompt builder. */
 export type PromptFamily = "claude" | "gpt";

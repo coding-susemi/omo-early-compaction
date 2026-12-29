@@ -43,6 +43,13 @@ import {
   resolveInheritedTaskIntent,
 } from "./builtin-port/task-intent";
 import { NOTES_HEADER_RE, summaryTokens } from "./constants";
+import {
+  isResponseTruncated,
+  isSummaryStructurallyComplete,
+  resolveReasoningSuppressionOptions,
+  splitSpanMessages,
+  type ReasoningSuppressionOptions,
+} from "./generate-tuning";
 import type { JobKind } from "./policy";
 import type { PreparedSource } from "./prepare";
 import {
@@ -172,7 +179,7 @@ export interface GenerateAuth {
 }
 
 /** Options passed to `modelRegistry.complete`; all are `ModelsApiStreamOptions`. */
-export interface GenerateCompleteOptions {
+export interface GenerateCompleteOptions extends ReasoningSuppressionOptions {
   apiKey?: string;
   headers?: ProviderHeaders;
   extraBody?: Record<string, unknown>;
@@ -270,11 +277,35 @@ export function classifyProviderError(error: unknown): GenerateFailureReason {
   return "error";
 }
 
+export type GenerateStopReason =
+  | "stop"
+  | "length"
+  | "toolUse"
+  | "error"
+  | "aborted"
+  | "pending"
+  | "none";
+
+export interface GenerateDiagnostics {
+  readonly compactionModel?: string;
+  readonly maxTokens?: number;
+  readonly stopReason: GenerateStopReason;
+  readonly attempts: number;
+}
+
 export type GenerateOutcome =
-  | { status: "ok"; result: CompactionResult<EarlyCompactionDetails> }
-  | { status: "skipped"; reason: GenerateSkipReason }
-  | { status: "failed"; reason: GenerateFailureReason }
-  | { status: "aborted" };
+  | { status: "ok"; result: CompactionResult<EarlyCompactionDetails>; diagnostics?: GenerateDiagnostics }
+  | { status: "skipped"; reason: GenerateSkipReason; diagnostics?: GenerateDiagnostics }
+  | { status: "failed"; reason: GenerateFailureReason; diagnostics?: GenerateDiagnostics }
+  | { status: "aborted"; diagnostics?: GenerateDiagnostics };
+
+export {
+  isResponseTruncated,
+  isSummaryStructurallyComplete,
+  resolveReasoningSuppressionOptions,
+  splitSpanMessages,
+  type ReasoningSuppressionOptions,
+};
 
 /** True when `url` points at the local machine. */
 export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
@@ -329,6 +360,9 @@ export function buildNotesPrompt(previousSummary: string | undefined): BuiltProm
  * that estimate in real output tokens, so 1.5x cut about half of them.
  */
 export const REWRITE_SUMMARY_CAP_RATIO = 2.5;
+export const REWRITE_FIRST_MIN_OUTPUT_CAP = 24_576;
+export const REWRITE_FIRST_CAP_MULTIPLIER = 1.5;
+export const CONCISE_RETRY_CAP_MULTIPLIER = 1.5;
 
 /**
  * Output cap: notes reserve 80% of the output budget; rewrites also allow
@@ -342,10 +376,18 @@ export function outputCap(
   modelMaxTokens: number,
 ): number {
   const reserveCap = Math.floor(SOURCE_FIT_RATIO * reserveTokens);
-  const raw =
-    kind === "notes"
-      ? reserveCap
-      : Math.max(reserveCap, Math.ceil(REWRITE_SUMMARY_CAP_RATIO * previousSummaryTokens));
+  let raw: number;
+  if (kind === "notes") {
+    raw = reserveCap;
+  } else if (kind === "rewrite-first") {
+    const rewriteFirstHeadroom = Math.min(
+      REWRITE_FIRST_MIN_OUTPUT_CAP,
+      Math.ceil(REWRITE_FIRST_CAP_MULTIPLIER * reserveTokens),
+    );
+    raw = Math.max(reserveCap, rewriteFirstHeadroom);
+  } else {
+    raw = Math.max(reserveCap, Math.ceil(REWRITE_SUMMARY_CAP_RATIO * previousSummaryTokens));
+  }
   const bounded = modelMaxTokens > 0 ? Math.min(raw, modelMaxTokens) : raw;
   return Math.max(1, bounded);
 }
@@ -385,8 +427,9 @@ function concisePrompt(prompt: BuiltPrompt, maxTokens: number): BuiltPrompt {
     system: `${prompt.system}
 
 Use at most ${target} tokens for the complete response, including all required sections and closing tags.
-Keep verbatim user requests, constraints, and identifiers intact. Save space by removing repetition
-and compressing descriptive commentary, not by dropping required information. Finish every section.`,
+Keep reasoning brief and direct. Do not copy verbose logs or repetitive tool output; compress repeated
+diagnostics into concise bullets while keeping verbatim user requests, constraints, and identifiers intact.
+Finish every required section and closing tag cleanly.`,
   };
 }
 
@@ -427,10 +470,51 @@ function responseText(response: AssistantMessage): string {
     .trim();
 }
 
-function responseOutputTokens(response: AssistantMessage, text: string): number {
-  const usage = response.usage as Usage | undefined;
-  if (usage && Number.isFinite(usage.output) && usage.output > 0) return usage.output;
-  return textTokens(text);
+function toGenerateStopReason(stopReason: string | undefined): GenerateStopReason {
+  switch (stopReason) {
+    case "stop":
+    case "length":
+    case "toolUse":
+    case "error":
+    case "aborted":
+    case "pending":
+      return stopReason;
+    default:
+      return "none";
+  }
+}
+
+function mergeUsage(first: Usage, second: Usage): Usage {
+  const firstReasoning = (first as Usage & { reasoning?: number }).reasoning;
+  const secondReasoning = (second as Usage & { reasoning?: number }).reasoning;
+  const hasReasoning =
+    (typeof firstReasoning === "number" && Number.isFinite(firstReasoning)) ||
+    (typeof secondReasoning === "number" && Number.isFinite(secondReasoning));
+  const merged: Usage = {
+    input: (first.input ?? 0) + (second.input ?? 0),
+    output: (first.output ?? 0) + (second.output ?? 0),
+    cacheRead: (first.cacheRead ?? 0) + (second.cacheRead ?? 0),
+    cacheWrite: (first.cacheWrite ?? 0) + (second.cacheWrite ?? 0),
+    totalTokens: (first.totalTokens ?? 0) + (second.totalTokens ?? 0),
+    cost: {
+      input: (first.cost?.input ?? 0) + (second.cost?.input ?? 0),
+      output: (first.cost?.output ?? 0) + (second.cost?.output ?? 0),
+      cacheRead: (first.cost?.cacheRead ?? 0) + (second.cost?.cacheRead ?? 0),
+      cacheWrite: (first.cost?.cacheWrite ?? 0) + (second.cost?.cacheWrite ?? 0),
+      total: (first.cost?.total ?? 0) + (second.cost?.total ?? 0),
+    },
+  };
+  if (hasReasoning) {
+    (merged as Usage & { reasoning?: number }).reasoning =
+      (typeof firstReasoning === "number" && Number.isFinite(firstReasoning) ? firstReasoning : 0) +
+      (typeof secondReasoning === "number" && Number.isFinite(secondReasoning) ? secondReasoning : 0);
+  }
+  return merged;
+}
+
+function boundedMaxTokens(raw: number, modelMaxTokens: number): number {
+  const bounded = modelMaxTokens > 0 ? Math.min(raw, modelMaxTokens) : raw;
+  return Math.max(1, bounded);
 }
 
 /**
@@ -456,15 +540,31 @@ export async function generateCompaction(
   if (settings.model !== undefined && settings.model !== "") {
     const slash = settings.model.indexOf("/");
     if (slash <= 0 || slash === settings.model.length - 1) {
-      return { status: "skipped", reason: "model-unresolved" };
+      return {
+        status: "skipped",
+        reason: "model-unresolved",
+        diagnostics: { stopReason: "none", attempts: 0 },
+      };
     }
     const provider = settings.model.slice(0, slash);
     const modelId = settings.model.slice(slash + 1);
     model = ctx.modelRegistry.find(provider, modelId);
-    if (!model) return { status: "skipped", reason: "model-unresolved" };
+    if (!model) {
+      return {
+        status: "skipped",
+        reason: "model-unresolved",
+        diagnostics: { stopReason: "none", attempts: 0 },
+      };
+    }
   } else {
     model = ctx.getCompactionModel?.() ?? ctx.model;
-    if (!model) return { status: "skipped", reason: "model-unresolved" };
+    if (!model) {
+      return {
+        status: "skipped",
+        reason: "model-unresolved",
+        diagnostics: { stopReason: "none", attempts: 0 },
+      };
+    }
   }
 
   const sessionModel = ctx.model;
@@ -474,8 +574,28 @@ export async function generateCompaction(
     model.id === sessionModel.id &&
     isLocalBaseUrl(model.baseUrl)
   ) {
-    return { status: "skipped", reason: "local-session-model" };
+    return {
+      status: "skipped",
+      reason: "local-session-model",
+      diagnostics: {
+        compactionModel: `${model.provider}/${model.id}`,
+        stopReason: "none",
+        attempts: 0,
+      },
+    };
   }
+
+  const modelLabel = `${model.provider}/${model.id}`;
+  const diagnostics = (
+    maxTokensUsed: number | undefined,
+    stopReason: GenerateStopReason,
+    attempts: number,
+  ): GenerateDiagnostics => ({
+    compactionModel: modelLabel,
+    ...(maxTokensUsed !== undefined ? { maxTokens: maxTokensUsed } : {}),
+    stopReason,
+    attempts,
+  });
 
   // ---- prompt, input and size fit ---------------------------------------
   const manifestEnabled = input.manifest === true;
@@ -501,10 +621,14 @@ export async function generateCompaction(
     try {
       inheritedTaskIntent = resolveInheritedTaskIntent(await ctx.sessionManager.getBranch());
     } catch {
-      return input.signal?.aborted ? { status: "aborted" } : { status: "failed", reason: "error" };
+      return input.signal?.aborted
+        ? { status: "aborted", diagnostics: diagnostics(undefined, "aborted", 0) }
+        : { status: "failed", reason: "error", diagnostics: diagnostics(undefined, "error", 0) };
     }
   }
-  if (input.signal?.aborted) return { status: "aborted" };
+  if (input.signal?.aborted) {
+    return { status: "aborted", diagnostics: diagnostics(undefined, "aborted", 0) };
+  }
 
   const prompt = promptFor(kind, model, promptPreviousSummary, inheritedTaskIntent);
   const conversation = serializeConversation(convertToLlm(source.spanMessages));
@@ -516,22 +640,46 @@ export async function generateCompaction(
       ? settings.reserveTokens
       : DEFAULT_RESERVE_TOKENS;
   const previousSummaryTokenCount = summaryTokens(previousSummary ?? "");
-  const maxTokens = outputCap(
+  const desiredMaxTokens = outputCap(
     kind,
     reserveTokens,
     previousSummaryTokenCount,
     model.maxTokens,
   );
+  const reserveFloorCap = boundedMaxTokens(
+    Math.floor(SOURCE_FIT_RATIO * reserveTokens),
+    model.maxTokens,
+  );
 
   const contextWindow = model.contextWindow;
   if (!(contextWindow > 0)) {
-    return { status: "skipped", reason: "source-too-large" };
+    return {
+      status: "skipped",
+      reason: "source-too-large",
+      diagnostics: diagnostics(desiredMaxTokens, "none", 0),
+    };
   }
-  const availableSystemTokens =
-    SOURCE_FIT_RATIO * contextWindow - textTokens(conversation) - textTokens(prompt.user) - maxTokens;
+  const sourceWindowBudget = Math.floor(SOURCE_FIT_RATIO * contextWindow);
+  const baseInputTokens = textTokens(conversation) + textTokens(prompt.user);
+  const probePrompt = input.concise ? concisePrompt(prompt, desiredMaxTokens) : prompt;
+  const maxAllowedOutput = sourceWindowBudget - baseInputTokens - textTokens(probePrompt.system);
+  const minRequiredCap = kind === "rewrite-first" ? reserveFloorCap : desiredMaxTokens;
+  if (maxAllowedOutput < minRequiredCap) {
+    return {
+      status: "skipped",
+      reason: "source-too-large",
+      diagnostics: diagnostics(desiredMaxTokens, "none", 0),
+    };
+  }
+  const maxTokens = Math.max(minRequiredCap, Math.min(desiredMaxTokens, maxAllowedOutput));
   const initialPrompt = input.concise ? concisePrompt(prompt, maxTokens) : prompt;
+  const availableSystemTokens = sourceWindowBudget - baseInputTokens - maxTokens;
   if (textTokens(initialPrompt.system) > availableSystemTokens) {
-    return { status: "skipped", reason: "source-too-large" };
+    return {
+      status: "skipped",
+      reason: "source-too-large",
+      diagnostics: diagnostics(maxTokens, "none", 0),
+    };
   }
 
   // ---- auth --------------------------------------------------------------
@@ -541,10 +689,14 @@ export async function generateCompaction(
   try {
     auth = await ctx.modelRegistry.getApiKeyAndHeaders(model, session);
   } catch {
-    return { status: "failed", reason: "auth" };
+    return { status: "failed", reason: "auth", diagnostics: diagnostics(maxTokens, "none", 0) };
   }
-  if (input.signal?.aborted) return { status: "aborted" };
-  if (!auth.ok) return { status: "failed", reason: "auth" };
+  if (input.signal?.aborted) {
+    return { status: "aborted", diagnostics: diagnostics(maxTokens, "aborted", 0) };
+  }
+  if (!auth.ok) {
+    return { status: "failed", reason: "auth", diagnostics: diagnostics(maxTokens, "none", 0) };
+  }
 
   // ---- model calls under a shared deadline ------------------------------
   const controller = new AbortController();
@@ -563,70 +715,296 @@ export async function generateCompaction(
   const timerWithUnref = timer as unknown as { unref?: () => void };
   timerWithUnref.unref?.();
 
-  let response: AssistantMessage;
-  let rawText: string;
+  let response: AssistantMessage | undefined;
+  let finalUsage: Usage | undefined;
+  let rawText = "";
+  let attempts = 0;
+  let lastMaxTokens = maxTokens;
+  let lastStopReason: GenerateStopReason = "none";
+
   try {
     const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-    const options: GenerateCompleteOptions = {
+    const suppression = resolveReasoningSuppressionOptions(requestModel);
+    const baseOptions: Omit<GenerateCompleteOptions, "maxTokens"> = {
       ...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
       ...(auth.headers !== undefined ? { headers: auth.headers } : {}),
       ...(auth.extraBody !== undefined ? { extraBody: auth.extraBody } : {}),
+      ...suppression,
       ...session,
-      maxTokens,
       signal: controller.signal,
     };
-    let attemptPrompt = initialPrompt;
-    for (;;) {
-      if (controller.signal.aborted) return { status: "aborted" };
-      response = await ctx.modelRegistry.complete(
+
+    const callComplete = async (
+      callPrompt: BuiltPrompt,
+      callConversation: string,
+      callMaxTokens: number,
+    ): Promise<AssistantMessage> => {
+      attempts += 1;
+      lastMaxTokens = callMaxTokens;
+      const res = await ctx.modelRegistry.complete(
         requestModel,
-        requestContext(attemptPrompt, conversation),
-        options,
+        requestContext(callPrompt, callConversation),
+        { ...baseOptions, maxTokens: callMaxTokens },
       );
+      lastStopReason = toGenerateStopReason(res.stopReason);
+      return res;
+    };
+
+    let attemptPrompt = initialPrompt;
+    let attemptMaxTokens = maxTokens;
+    let needsSplitFallback = false;
+
+    for (;;) {
+      if (controller.signal.aborted) {
+        return {
+          status: "aborted",
+          diagnostics: diagnostics(lastMaxTokens, "aborted", attempts),
+        };
+      }
+      response = await callComplete(attemptPrompt, conversation, attemptMaxTokens);
       if (controller.signal.aborted || response.stopReason === "aborted") {
-        return { status: "aborted" };
+        return {
+          status: "aborted",
+          diagnostics: diagnostics(lastMaxTokens, "aborted", attempts),
+        };
       }
       if (response.stopReason === "error") {
-        return { status: "failed", reason: classifyProviderError(response.errorMessage) };
+        return {
+          status: "failed",
+          reason: classifyProviderError(response.errorMessage),
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
       }
 
       rawText = responseText(response);
-      const truncated =
-        response.stopReason === "length" ||
-        (rawText !== "" && responseOutputTokens(response, rawText) >= TRUNCATION_RATIO * maxTokens);
-      if (!truncated) break;
+      const truncated = isResponseTruncated({
+        response,
+        rawText,
+        maxTokens: attemptMaxTokens,
+        truncationRatio: TRUNCATION_RATIO,
+        kind,
+      });
+      if (!truncated) {
+        finalUsage = response.usage;
+        break;
+      }
 
-      if (
-        input.concise ||
-        attemptPrompt !== initialPrompt ||
-        (kind !== "notes" && kind !== "rewrite-first")
-      ) {
-        return { status: "failed", reason: "truncated" };
+      if (input.concise || (kind !== "notes" && kind !== "rewrite-first")) {
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
       }
+
+      if (attemptPrompt !== initialPrompt) {
+        if (kind === "rewrite-first") {
+          needsSplitFallback = true;
+          break;
+        }
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+
       attemptPrompt = concisePrompt(prompt, maxTokens);
-      if (textTokens(attemptPrompt.system) > availableSystemTokens) {
-        return { status: "failed", reason: "truncated" };
+      const maxRetryBudget =
+        sourceWindowBudget - baseInputTokens - textTokens(attemptPrompt.system);
+      if (maxRetryBudget < maxTokens) {
+        if (kind === "rewrite-first") {
+          needsSplitFallback = true;
+          break;
+        }
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
       }
+      if (kind === "rewrite-first") {
+        const expanded = boundedMaxTokens(
+          Math.ceil(maxTokens * CONCISE_RETRY_CAP_MULTIPLIER),
+          model.maxTokens,
+        );
+        attemptMaxTokens = Math.max(maxTokens, Math.min(expanded, maxRetryBudget));
+      } else {
+        attemptMaxTokens = maxTokens;
+      }
+    }
+
+    if (needsSplitFallback) {
+      const split = splitSpanMessages(source.spanMessages);
+      if (!split || controller.signal.aborted) {
+        return controller.signal.aborted
+          ? { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) }
+          : { status: "failed", reason: "truncated", diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts) };
+      }
+
+      const [firstSpan, secondSpan] = split;
+      const promptFamily = resolvePromptFamily(model);
+      const splitDesiredCap = boundedMaxTokens(
+        Math.ceil(maxTokens * CONCISE_RETRY_CAP_MULTIPLIER),
+        model.maxTokens,
+      );
+
+      const firstConversation = serializeConversation(convertToLlm(firstSpan));
+      const firstPrompt = concisePrompt(
+        buildPrompt({ variant: "default", promptFamily }),
+        maxTokens,
+      );
+      const firstMaxBudget =
+        sourceWindowBudget -
+        textTokens(firstConversation) -
+        textTokens(firstPrompt.user) -
+        textTokens(firstPrompt.system);
+      if (firstMaxBudget < reserveFloorCap) {
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      const firstCap = Math.max(reserveFloorCap, Math.min(splitDesiredCap, firstMaxBudget));
+      const firstRes = await callComplete(firstPrompt, firstConversation, firstCap);
+      if (controller.signal.aborted || firstRes.stopReason === "aborted") {
+        return { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) };
+      }
+      if (firstRes.stopReason === "error") {
+        return {
+          status: "failed",
+          reason: classifyProviderError(firstRes.errorMessage),
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      const firstRaw = responseText(firstRes);
+      if (
+        isResponseTruncated({
+          response: firstRes,
+          rawText: firstRaw,
+          maxTokens: firstCap,
+          truncationRatio: TRUNCATION_RATIO,
+          kind: "rewrite-first",
+        })
+      ) {
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      if (firstRaw === "") {
+        return {
+          status: "failed",
+          reason: "empty",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      const firstExtracted = extractTaskIntent(firstRaw);
+      const firstBody = firstExtracted.summaryText;
+      if (firstBody === "") {
+        return {
+          status: "failed",
+          reason: "empty",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      inheritedTaskIntent = firstExtracted.taskIntent ?? inheritedTaskIntent;
+
+      if (controller.signal.aborted) {
+        return { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) };
+      }
+
+      const secondConversation = serializeConversation(convertToLlm(secondSpan));
+      const secondPrompt = concisePrompt(
+        buildPrompt({
+          variant: "update",
+          promptFamily,
+          previousSummary: firstBody,
+          ...(inheritedTaskIntent ? { taskIntent: inheritedTaskIntent } : {}),
+        }),
+        maxTokens,
+      );
+      const secondDesiredCap = Math.max(
+        splitDesiredCap,
+        outputCap("rewrite", reserveTokens, summaryTokens(firstBody), model.maxTokens),
+      );
+      const secondMaxBudget =
+        sourceWindowBudget -
+        textTokens(secondConversation) -
+        textTokens(secondPrompt.user) -
+        textTokens(secondPrompt.system);
+      if (secondMaxBudget < reserveFloorCap) {
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      const secondCap = Math.max(reserveFloorCap, Math.min(secondDesiredCap, secondMaxBudget));
+      const secondRes = await callComplete(secondPrompt, secondConversation, secondCap);
+      if (controller.signal.aborted || secondRes.stopReason === "aborted") {
+        return { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) };
+      }
+      if (secondRes.stopReason === "error") {
+        return {
+          status: "failed",
+          reason: classifyProviderError(secondRes.errorMessage),
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      rawText = responseText(secondRes);
+      if (
+        isResponseTruncated({
+          response: secondRes,
+          rawText,
+          maxTokens: secondCap,
+          truncationRatio: TRUNCATION_RATIO,
+          kind: "rewrite",
+        })
+      ) {
+        return {
+          status: "failed",
+          reason: "truncated",
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+        };
+      }
+      response = secondRes;
+      finalUsage = mergeUsage(firstRes.usage, secondRes.usage);
     }
   } catch (error) {
     return controller.signal.aborted
-      ? { status: "aborted" }
+      ? { status: "aborted", diagnostics: diagnostics(lastMaxTokens, "aborted", attempts) }
       : {
           status: "failed",
           reason: classifyProviderError(error),
+          diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
         };
   } finally {
     clearTimeout(timer);
     callerSignal?.removeEventListener("abort", forwardAbort);
   }
 
-  if (rawText === "") return { status: "failed", reason: "empty" };
+  if (rawText === "" || !response) {
+    return {
+      status: "failed",
+      reason: "empty",
+      diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+    };
+  }
 
   // ---- result ------------------------------------------------------------
   const extracted = extractTaskIntent(rawText);
   const taskIntent = extracted.taskIntent ?? inheritedTaskIntent;
   const body = extracted.summaryText;
-  if (body === "") return { status: "failed", reason: "empty" };
+  if (body === "") {
+    return {
+      status: "failed",
+      reason: "empty",
+      diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+    };
+  }
 
   const at = input.now?.() ?? new Date();
   const priorNotesBlocks = input.notesBlocks ?? countNotesBlocks(promptPreviousSummary);
@@ -668,7 +1046,11 @@ export async function generateCompaction(
     });
     const verified = verifyVerbatimManifest(sealedManifest);
     if (!verified.ok) {
-      return { status: "failed", reason: "error" };
+      return {
+        status: "failed",
+        reason: "error",
+        diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
+      };
     }
     if (bounded.text) {
       summary = `${baseSummary}\n\n${bounded.text}`;
@@ -709,8 +1091,9 @@ export async function generateCompaction(
       firstKeptEntryId: source.firstKeptEntryId,
       tokensBefore: source.tokensBefore,
       estimatedTokensAfter,
-      usage: response.usage,
+      usage: finalUsage ?? response.usage,
       details,
     },
+    diagnostics: diagnostics(lastMaxTokens, lastStopReason, attempts),
   };
 }

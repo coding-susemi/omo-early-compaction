@@ -524,3 +524,97 @@ const eventNames: MetricsEventName[] = [
 test("schema exports the nine events", () => {
   expect(eventNames).toHaveLength(9);
 });
+
+describe("metrics: job_end diagnostic fields", () => {
+  test("accepts optional compactionModel, maxTokens, stopReason, and attempts while preserving legacy writes", () => {
+    const dir = tempDir();
+    const writer = writerFor(dir);
+    writer.write("job_end", {
+      jobId: "legacy-1",
+      outcome: "ready",
+      reason: "ok",
+      ms: 42,
+      inputTokens: 100,
+      outputTokens: 50,
+    });
+    writer.write("job_end", {
+      jobId: "diag-2",
+      outcome: "failed",
+      reason: "truncated",
+      ms: 1200,
+      inputTokens: 0,
+      outputTokens: 0,
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 24_576,
+      stopReason: "length",
+      attempts: 4,
+    });
+    writer.close();
+
+    const [legacy, diag] = readEvents(metricsPath(dir));
+    expect(legacy).toEqual({
+      v: 1,
+      ts: "2026-10-19T00:00:00.000Z",
+      session: SESSION_HASH,
+      model: MODEL_LABEL,
+      event: "job_end",
+      jobId: "legacy-1",
+      outcome: "ready",
+      reason: "ok",
+      ms: 42,
+      inputTokens: 100,
+      outputTokens: 50,
+    });
+    expect(diag).toEqual({
+      v: 1,
+      ts: "2026-10-19T00:00:00.000Z",
+      session: SESSION_HASH,
+      model: MODEL_LABEL,
+      event: "job_end",
+      jobId: "diag-2",
+      outcome: "failed",
+      reason: "truncated",
+      ms: 1200,
+      inputTokens: 0,
+      outputTokens: 0,
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 24_576,
+      stopReason: "length",
+      attempts: 4,
+    });
+  });
+
+  test("rejects invalid values for optional job_end diagnostic fields", () => {
+    const dir = tempDir();
+    const writer = writerFor(dir);
+    const base = {
+      jobId: "diag-bad",
+      outcome: "failed",
+      reason: "truncated",
+      ms: 10,
+      inputTokens: 0,
+      outputTokens: 0,
+    };
+    expectMetricsError(
+      () => writeRaw(writer, "job_end", { ...base, stopReason: "free-text" }),
+      "invalid-enum",
+      "job_end.stopReason",
+    );
+    expectMetricsError(
+      () => writeRaw(writer, "job_end", { ...base, compactionModel: "m".repeat(201) }),
+      "string-too-long",
+      "job_end.compactionModel",
+    );
+    expectMetricsError(
+      () => writeRaw(writer, "job_end", { ...base, maxTokens: -1 }),
+      "invalid-number",
+      "job_end.maxTokens",
+    );
+    expectMetricsError(
+      () => writeRaw(writer, "job_end", { ...base, attempts: Number.NaN }),
+      "invalid-number",
+      "job_end.attempts",
+    );
+    expect(existsSync(join(dir, "early-compaction"))).toBe(false);
+  });
+});

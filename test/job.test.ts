@@ -2065,4 +2065,51 @@ describe("usage: 0 / absent conservative fallback", () => {
     expect(h.metrics.find("threshold_cross")).toHaveLength(0);
     expect(h.handle.getSession()?.phase).toBe("EMPTY");
   });
+
+  test("propagates generation diagnostics into job_end metrics for ok and failed outcomes", async () => {
+    const ready = await makeHarness({
+      generate: async () => ({
+        ...okOutcome(),
+        diagnostics: {
+          compactionModel: "opencode-go/deepseek-v4.1-flash",
+          maxTokens: 24_576,
+          stopReason: "stop",
+          attempts: 2,
+        },
+      }),
+    });
+    await ready.pi.emit("turn_end", { type: "turn_end" }, ready.ctx);
+    await flush();
+    expect(ready.metrics.find("job_end").at(-1)?.fields).toMatchObject({
+      outcome: "ready",
+      reason: "ok",
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 24_576,
+      stopReason: "stop",
+      attempts: 2,
+    });
+
+    const failed = await makeHarness({
+      generate: async () => ({
+        status: "failed",
+        reason: "truncated",
+        diagnostics: {
+          compactionModel: "opencode-go/deepseek-v4.1-flash",
+          maxTokens: 36_864,
+          stopReason: "length",
+          attempts: 4,
+        },
+      }),
+    });
+    await failed.pi.emit("turn_end", { type: "turn_end" }, failed.ctx);
+    await flush();
+    expect(failed.metrics.find("job_end").at(-1)?.fields).toMatchObject({
+      outcome: "failed",
+      reason: "truncated",
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 36_864,
+      stopReason: "length",
+      attempts: 4,
+    });
+  });
 });

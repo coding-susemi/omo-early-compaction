@@ -11,12 +11,16 @@ import { buildPrompt, resolvePromptFamily } from "../src/builtin-port/prompts";
 import { NOTES_HEADER_RE, NOTES_SECTION_TITLES } from "../src/constants";
 import {
   NOTES_PROMPT_SYSTEM,
+  REWRITE_FIRST_MIN_OUTPUT_CAP,
+  REWRITE_SUMMARY_CAP_RATIO,
   buildNotesPrompt,
   countNotesBlocks,
   generateCompaction,
+  isResponseTruncated,
   notesHeader,
   outputCap,
-  REWRITE_SUMMARY_CAP_RATIO,
+  resolveReasoningSuppressionOptions,
+  splitSpanMessages,
   type GenerateAuth,
   type GenerateCompactionSettings,
   type GenerateCompleteOptions,
@@ -52,12 +56,17 @@ function makeModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
   };
 }
 
-function usage(output: number, input = 10): AssistantMessage["usage"] {
+function usage(
+  output: number,
+  input = 10,
+  reasoning?: number,
+): AssistantMessage["usage"] {
   return {
     input,
     output,
     cacheRead: 0,
     cacheWrite: 0,
+    ...(reasoning !== undefined ? { reasoning } : {}),
     totalTokens: input + output,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
@@ -65,15 +74,26 @@ function usage(output: number, input = 10): AssistantMessage["usage"] {
 
 function assistant(
   text: string,
-  options: { outputTokens?: number; stopReason?: AssistantMessage["stopReason"] } = {},
+  options: {
+    outputTokens?: number;
+    inputTokens?: number;
+    reasoningTokens?: number;
+    thinkingText?: string;
+    stopReason?: AssistantMessage["stopReason"];
+  } = {},
 ): AssistantMessage {
+  const content: AssistantMessage["content"] = [];
+  if (options.thinkingText !== undefined) {
+    content.push({ type: "thinking", thinking: options.thinkingText });
+  }
+  content.push({ type: "text", text });
   return {
     role: "assistant",
-    content: [{ type: "text", text }],
+    content,
     api: "openai-completions",
     provider: SUMMARY_PROVIDER,
     model: SUMMARY_MODEL,
-    usage: usage(options.outputTokens ?? 100),
+    usage: usage(options.outputTokens ?? 100, options.inputTokens ?? 10, options.reasoningTokens),
     stopReason: options.stopReason ?? "stop",
     timestamp: 0,
   };
@@ -237,14 +257,18 @@ describe("provider request identity and failure class", () => {
   test("an empty length stop still triggers the truncated rewrite route", async () => {
     const { ctx } = makeContext({ complete: async () => assistant("", { stopReason: "length" }) });
     expect(await generateCompaction({ctx, kind: "rewrite", source: source(), jobId: "cut"}))
-      .toEqual({ status: "failed", reason: "truncated" });
+      .toMatchObject({
+        status: "failed",
+        reason: "truncated",
+        diagnostics: { stopReason: "length", attempts: 1 },
+      });
   });
 
   test.each([[429, "rate-limited"], [503, "unavailable"], [400, "rejected"]] as const)(
     "keeps structured provider status %i without exposing the payload",
     async (status, reason) => {
       const { ctx } = makeContext({ complete: async () => { throw { status, message: "private" }; } });
-      expect(await run(ctx)).toEqual({ status: "failed", reason });
+      expect(await run(ctx)).toMatchObject({ status: "failed", reason });
     },
   );
 
@@ -270,7 +294,7 @@ describe("provider request identity and failure class", () => {
     const { ctx } = makeContext({
       complete: async () => ({ ...assistant("", { stopReason: "error" }), errorMessage }),
     });
-    expect(await run(ctx)).toEqual({ status: "failed", reason });
+    expect(await run(ctx)).toMatchObject({ status: "failed", reason });
   });
 
   test("classifies a thrown provider error the same way", async () => {
@@ -279,7 +303,7 @@ describe("provider request identity and failure class", () => {
         throw new Error("opencode-go API error (429): limit");
       },
     });
-    expect(await run(ctx)).toEqual({ status: "failed", reason: "rate-limited" });
+    expect(await run(ctx)).toMatchObject({ status: "failed", reason: "rate-limited" });
   });
 });
 
@@ -510,11 +534,22 @@ describe("skip and failure paths", () => {
       expect(result.result.summary).toContain(MANIFEST_HEADING);
       expect(calls).toHaveLength(2);
       expect(calls[1]!.context.messages).toEqual(calls[0]!.context.messages);
-      expect(calls[1]!.context.systemPrompt).toContain("9830 tokens");
+      const expectedFirstCap = kind === "rewrite-first" ? REWRITE_FIRST_MIN_OUTPUT_CAP : 13_107;
+      const expectedRetryCap = kind === "rewrite-first" ? 32_768 : 13_107;
+      expect(calls[0]!.options.maxTokens).toBe(expectedFirstCap);
+      expect(calls[1]!.context.systemPrompt).toContain(
+        `${Math.floor(0.75 * expectedFirstCap)} tokens`,
+      );
       expect(calls[1]!.options).toMatchObject({
-        maxTokens: 13_107,
+        maxTokens: expectedRetryCap,
         sessionId: "same-session",
         signal: calls[0]!.options.signal,
+      });
+      expect(result.diagnostics).toEqual({
+        compactionModel: "opencode-go/deepseek-v4.1-flash",
+        maxTokens: expectedRetryCap,
+        stopReason: "stop",
+        attempts: 2,
       });
     });
   }
@@ -530,7 +565,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-unresolved",
     });
-    expect(outcome).toEqual({ status: "skipped", reason: "model-unresolved" });
+    expect(outcome).toMatchObject({
+      status: "skipped",
+      reason: "model-unresolved",
+      diagnostics: { stopReason: "none", attempts: 0 },
+    });
     expect(calls).toHaveLength(0);
   });
 
@@ -547,7 +586,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-local",
     });
-    expect(outcome).toEqual({ status: "skipped", reason: "local-session-model" });
+    expect(outcome).toMatchObject({
+      status: "skipped",
+      reason: "local-session-model",
+      diagnostics: { compactionModel: "local/strata", stopReason: "none", attempts: 0 },
+    });
     expect(calls).toHaveLength(0);
   });
 
@@ -559,7 +602,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-auth",
     });
-    expect(outcome).toEqual({ status: "failed", reason: "auth" });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: "auth",
+      diagnostics: { stopReason: "none", attempts: 0 },
+    });
     expect(calls).toHaveLength(0);
   });
 
@@ -575,7 +622,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-large",
     });
-    expect(outcome).toEqual({ status: "skipped", reason: "source-too-large" });
+    expect(outcome).toMatchObject({
+      status: "skipped",
+      reason: "source-too-large",
+      diagnostics: { stopReason: "none", attempts: 0 },
+    });
     expect(calls).toHaveLength(0);
   });
 
@@ -591,7 +642,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-truncated",
     });
-    expect(outcome).toEqual({ status: "failed", reason: "truncated" });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: "truncated",
+      diagnostics: { maxTokens: 800, stopReason: "stop", attempts: 2 },
+    });
     expect("result" in outcome).toBe(false);
     expect(calls).toHaveLength(2);
   });
@@ -608,7 +663,11 @@ describe("skip and failure paths", () => {
       source: source(),
       jobId: "job-notes-fallback",
     });
-    expect(outcome).toEqual({ status: "failed", reason: "truncated" });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: "truncated",
+      diagnostics: { maxTokens: 800, stopReason: "length", attempts: 1 },
+    });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.context.systemPrompt).toContain("600 tokens");
   });
@@ -643,8 +702,377 @@ describe("skip and failure paths", () => {
     controller.abort();
 
     const outcome = await pending;
-    expect(outcome).toEqual({ status: "aborted" });
+    expect(outcome).toMatchObject({
+      status: "aborted",
+      diagnostics: { stopReason: "aborted", attempts: 1 },
+    });
     expect("result" in outcome).toBe(false);
+  });
+});
+
+describe("reasoning suppression, outputCap bounds, truncation accuracy, and rewrite-first split fallback", () => {
+  const COMPLETE_REWRITE = `<task-intent>
+ORIGINAL_REQUEST: fix rewrite-first truncation
+</task-intent>
+<summary>
+## 1. User Requests (Verbatim)
+- Keep C:\\repo\\file.ts exactly.
+## 2. Final Goal
+- Eliminate rewrite-first truncation.
+## 3. Constraints & Preferences (Verbatim Only)
+- Never touch settings.json.
+## 4. Work Completed
+- Implemented reasoning suppression and split fallback.
+## 5. Active Working Context
+- C:\\repo\\file.ts
+## 6. Remaining Tasks
+- Run tests.
+## 7. Exact Next Steps
+- Execute bun test.
+</summary>`;
+
+  test.each([
+    {
+      name: "opencode-go deepseek-v4.1-flash (off: null, low: low)",
+      model: {
+        ...makeModel({
+          api: "openai-completions",
+          provider: "opencode-go",
+          id: "deepseek-v4.1-flash",
+          reasoning: true,
+        }),
+        thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", max: "max" },
+      } as unknown as Model<Api>,
+      expected: { reasoningEffort: "low" },
+    },
+    {
+      name: "openai-completions reasoning model with disableable thinking",
+      model: {
+        ...makeModel({
+          api: "openai-completions",
+          provider: "opencode-go",
+          id: "deepseek-v4-pro",
+          reasoning: true,
+        }),
+        thinkingLevelMap: { minimal: null, low: null, high: "high", max: "max" },
+      } as unknown as Model<Api>,
+      expected: { preferDisabledThinking: true },
+    },
+    {
+      name: "openai-completions reasoning model with only high/max (off: null, low: null)",
+      model: {
+        ...makeModel({
+          api: "openai-completions",
+          provider: "custom",
+          id: "high-only",
+          reasoning: true,
+        }),
+        thinkingLevelMap: { off: null, minimal: null, low: null, high: "high", max: "max" },
+      } as unknown as Model<Api>,
+      expected: {},
+    },
+    {
+      name: "anthropic-messages reasoning model",
+      model: makeModel({ api: "anthropic-messages", provider: "anthropic", id: "claude-haiku-5-5", reasoning: true }),
+      expected: { thinkingEnabled: false },
+    },
+    {
+      name: "google-generative-ai reasoning model",
+      model: makeModel({ api: "google-generative-ai", provider: "google", id: "gemini-4-argon", reasoning: true }),
+      expected: { thinking: { enabled: false } },
+    },
+    {
+      name: "openai-responses reasoning model",
+      model: makeModel({ api: "openai-responses", provider: "openai", id: "gpt-6", reasoning: true }),
+      expected: { reasoningEffort: "low" },
+    },
+    {
+      name: "non-reasoning model receives no suppression fields",
+      model: makeModel({ api: "openai-completions", reasoning: false }),
+      expected: {},
+    },
+    {
+      name: "unknown custom API receives no suppression fields",
+      model: makeModel({ api: "custom-vendor-api" as Api, reasoning: true }),
+      expected: {},
+    },
+  ])("resolves and forwards reasoning suppression: $name", async ({ model, expected }) => {
+    expect(resolveReasoningSuppressionOptions(model)).toEqual(expected);
+    const { ctx, calls } = makeContext({
+      summarizer: model,
+      settings: { model: `${model.provider}/${model.id}`, reserveTokens: 16_384 },
+      complete: async () => assistant(COMPLETE_REWRITE),
+    });
+    const outcome = await generateCompaction({
+      ctx,
+      kind: "rewrite-first",
+      source: source({ previousSummary: undefined }),
+      jobId: "job-suppression",
+    });
+    expect(outcome.status).toBe("ok");
+    expect(calls).toHaveLength(1);
+    for (const [k, v] of Object.entries(expected)) {
+      expect((calls[0]!.options as Record<string, unknown>)[k]).toEqual(v);
+    }
+    if (Object.keys(expected).length === 0) {
+      expect(calls[0]!.options.reasoningEffort).toBeUndefined();
+      expect(calls[0]!.options.preferDisabledThinking).toBeUndefined();
+      expect(calls[0]!.options.thinkingEnabled).toBeUndefined();
+      expect(calls[0]!.options.thinking).toBeUndefined();
+    }
+  });
+
+  test("rewrite-first outputCap gives headroom up to 24576 while obeying model.maxTokens and context window", async () => {
+    expect(outputCap("rewrite-first", 16_384, 0, 384_000)).toBe(24_576);
+    expect(outputCap("rewrite-first", 16_384, 0, 16_000)).toBe(16_000);
+    expect(outputCap("rewrite-first", 1_000, 0, 8_192)).toBe(1_500);
+    expect(outputCap("rewrite-first", 32_768, 0, 384_000)).toBe(26_214);
+
+    const tightModel = makeModel({
+      contextWindow: 50_000,
+      maxTokens: 384_000,
+    });
+    const { ctx, calls } = makeContext({
+      summarizer: tightModel,
+      settings: { reserveTokens: 16_384 },
+      complete: async () => assistant(COMPLETE_REWRITE),
+    });
+    const outcome = await generateCompaction({
+      ctx,
+      kind: "rewrite-first",
+      source: source({ previousSummary: undefined }),
+      jobId: "job-tight-window",
+    });
+    expect(outcome.status).toBe("ok");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options.maxTokens).toBeGreaterThanOrEqual(13_107);
+    expect(calls[0]!.options.maxTokens).toBeLessThan(24_576);
+  });
+
+  test("does not false-positive truncate when reasoning tokens inflate usage.output and text is complete", async () => {
+    const model = makeModel({
+      provider: "opencode-go",
+      id: "deepseek-v4.1-flash",
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+      reasoning: true,
+    });
+    const { ctx, calls } = makeContext({
+      summarizer: model,
+      settings: { model: "opencode-go/deepseek-v4.1-flash", reserveTokens: 16_384 },
+      complete: async () =>
+        assistant(COMPLETE_REWRITE, {
+          stopReason: "stop",
+          outputTokens: 24_200,
+          reasoningTokens: 20_000,
+        }),
+    });
+    const outcome = await generateCompaction({
+      ctx,
+      kind: "rewrite-first",
+      source: source({ previousSummary: undefined }),
+      jobId: "job-false-positive-reasoning",
+    });
+    expect(outcome.status).toBe("ok");
+    expect(calls).toHaveLength(1);
+    expect(outcome.diagnostics).toEqual({
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 24_576,
+      stopReason: "stop",
+      attempts: 1,
+    });
+
+    const withThinkingBlock = isResponseTruncated({
+      response: assistant(COMPLETE_REWRITE, {
+        stopReason: "stop",
+        outputTokens: 24_200,
+        thinkingText: "reasoning ".repeat(1_000),
+      }),
+      rawText: COMPLETE_REWRITE,
+      maxTokens: 24_576,
+      truncationRatio: 0.98,
+      kind: "rewrite-first",
+    });
+    expect(withThinkingBlock).toBe(false);
+  });
+
+  test.each([
+    {
+      name: "stopReason length even with reasoning tokens and complete text",
+      response: assistant(COMPLETE_REWRITE, {
+        stopReason: "length",
+        outputTokens: 24_200,
+        reasoningTokens: 20_000,
+      }),
+      rawText: COMPLETE_REWRITE,
+    },
+    {
+      name: "unclosed </summary> tag despite stopReason stop and reasoning tokens",
+      response: assistant("<summary>\n## 1. User Requests\n- cut mid-way", {
+        stopReason: "stop",
+        outputTokens: 24_200,
+        reasoningTokens: 20_000,
+      }),
+      rawText: "<summary>\n## 1. User Requests\n- cut mid-way",
+    },
+    {
+      name: "unclosed fenced code block inside summary",
+      response: assistant(`${COMPLETE_REWRITE.replace("</summary>", "```ts\nconst x = 1\n</summary>")}`, {
+        stopReason: "stop",
+        outputTokens: 24_200,
+        reasoningTokens: 20_000,
+      }),
+      rawText: `${COMPLETE_REWRITE.replace("</summary>", "```ts\nconst x = 1\n</summary>")}`,
+    },
+    {
+      name: "numbered sections cut before section 7",
+      response: assistant("<summary>\n## 1. User Requests\n- x\n## 4. Work Completed\n- partial\n</summary>", {
+        stopReason: "stop",
+        outputTokens: 24_200,
+        reasoningTokens: 20_000,
+      }),
+      rawText: "<summary>\n## 1. User Requests\n- x\n## 4. Work Completed\n- partial\n</summary>",
+    },
+    {
+      name: "visible output itself hits 98% even with reasoning tokens",
+      response: assistant(COMPLETE_REWRITE, {
+        stopReason: "stop",
+        outputTokens: 24_500,
+        reasoningTokens: 200,
+      }),
+      rawText: COMPLETE_REWRITE,
+    },
+  ])("genuine truncation is never accepted: $name", ({ response, rawText }) => {
+    expect(
+      isResponseTruncated({
+        response,
+        rawText,
+        maxTokens: 24_576,
+        truncationRatio: 0.98,
+        kind: "rewrite-first",
+      }),
+    ).toBe(true);
+  });
+
+  test("rewrite-first falls back once to bounded 2-chunk split after expanded concise retry truncates", async () => {
+    let callIndex = 0;
+    const model = makeModel({
+      provider: "opencode-go",
+      id: "deepseek-v4.1-flash",
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+      reasoning: true,
+    });
+    const { ctx, calls } = makeContext({
+      summarizer: model,
+      settings: { model: "opencode-go/deepseek-v4.1-flash", reserveTokens: 16_384 },
+      complete: async () => {
+        callIndex += 1;
+        if (callIndex <= 2) {
+          return assistant("CUT_PARTIAL", { stopReason: "length", outputTokens: 24_576 });
+        }
+        if (callIndex === 3) {
+          return assistant(
+            "<task-intent>\nORIGINAL_REQUEST: preserve both halves\n</task-intent>\n<summary>\n## 1. User Requests (Verbatim)\n- First half work\n## 7. Exact Next Steps\n- Continue second half\n</summary>",
+            { inputTokens: 1_000, outputTokens: 500 },
+          );
+        }
+        return assistant(COMPLETE_REWRITE, { inputTokens: 1_200, outputTokens: 600 });
+      },
+    });
+    const spanMessages = [
+      { role: "user", content: [{ type: "text", text: "FIRST_CHUNK_TOKEN C:\\repo\\first.ts" }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "text", text: "Handled first half." }], timestamp: 2 },
+      { role: "user", content: [{ type: "text", text: "SECOND_CHUNK_TOKEN C:\\repo\\second.ts" }], timestamp: 3 },
+      { role: "assistant", content: [{ type: "text", text: "Handled second half." }], timestamp: 4 },
+    ] as unknown as PreparedSource["spanMessages"];
+
+    const outcome = await generateCompaction({
+      ctx,
+      kind: "rewrite-first",
+      manifest: true,
+      source: source({ previousSummary: undefined, spanMessages }),
+      jobId: "job-split-recover",
+    });
+
+    expect(outcome.status).toBe("ok");
+    if (outcome.status !== "ok") return;
+    expect(calls).toHaveLength(4);
+    expect(calls[0]!.options.maxTokens).toBe(24_576);
+    expect(calls[1]!.options.maxTokens).toBe(36_864);
+    expect(conversationText(calls[2]!.context)).toContain("FIRST_CHUNK_TOKEN");
+    expect(conversationText(calls[2]!.context)).not.toContain("SECOND_CHUNK_TOKEN");
+    expect(conversationText(calls[3]!.context)).toContain("SECOND_CHUNK_TOKEN");
+    expect(promptText(calls[3]!.context)).toContain("First half work");
+    expect(outcome.result.summary).toContain("C:\\repo\\first.ts");
+    expect(outcome.result.summary).toContain("C:\\repo\\second.ts");
+    expect(outcome.result.usage?.input).toBe(2_200);
+    expect(outcome.result.usage?.output).toBe(1_100);
+    expect(outcome.diagnostics).toEqual({
+      compactionModel: "opencode-go/deepseek-v4.1-flash",
+      maxTokens: 36_864,
+      stopReason: "stop",
+      attempts: 4,
+    });
+  });
+
+  test("split fallback is strictly bounded (max 1) and skips when span has fewer than 2 messages", async () => {
+    const model = makeModel({ contextWindow: 1_000_000, maxTokens: 65_536 });
+    const alwaysCut = makeContext({
+      summarizer: model,
+      settings: { reserveTokens: 16_384 },
+      complete: async () => assistant("CUT", { stopReason: "length" }),
+    });
+    const failedSplit = await generateCompaction({
+      ctx: alwaysCut.ctx,
+      kind: "rewrite-first",
+      source: source({ previousSummary: undefined }),
+      jobId: "job-split-bounded",
+    });
+    expect(failedSplit).toMatchObject({
+      status: "failed",
+      reason: "truncated",
+      diagnostics: { stopReason: "length", attempts: 3 },
+    });
+    expect(alwaysCut.calls).toHaveLength(3);
+
+    const singleMsg = makeContext({
+      summarizer: model,
+      settings: { reserveTokens: 16_384 },
+      complete: async () => assistant("CUT", { stopReason: "length" }),
+    });
+    const failedSingle = await generateCompaction({
+      ctx: singleMsg.ctx,
+      kind: "rewrite-first",
+      source: source({
+        previousSummary: undefined,
+        spanMessages: [
+          { role: "user", content: [{ type: "text", text: "only one message" }], timestamp: 1 },
+        ] as unknown as PreparedSource["spanMessages"],
+      }),
+      jobId: "job-single-msg",
+    });
+    expect(failedSingle).toMatchObject({
+      status: "failed",
+      reason: "truncated",
+      diagnostics: { stopReason: "length", attempts: 2 },
+    });
+    expect(singleMsg.calls).toHaveLength(2);
+  });
+
+  test("splitSpanMessages keeps assistant toolCall paired with its following toolResult", () => {
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "a".repeat(200) }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "b".repeat(200) }], timestamp: 3 },
+      { role: "user", content: [{ type: "text", text: "c".repeat(200) }], timestamp: 4 },
+    ] as unknown as PreparedSource["spanMessages"];
+
+    const split = splitSpanMessages(messages);
+    expect(split).not.toBeNull();
+    if (!split) return;
+    expect((split[1][0] as { role?: string }).role).not.toBe("toolResult");
+    expect(split[0].length + split[1].length).toBe(messages.length);
   });
 });
 

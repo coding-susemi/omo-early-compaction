@@ -38,6 +38,7 @@ import {
   isLocalBaseUrl,
   type EarlyCompactionDetails,
   type GenerateContext,
+  type GenerateDiagnostics,
   type GenerateOutcome,
 } from "./generate";
 import type { GateResult } from "./gate";
@@ -409,6 +410,27 @@ function todoRestorePending(branch: readonly SessionEntry[]): boolean {
   }
 
   return snapshotExists && (currentTodos ?? []).length === 0;
+}
+
+function diagnosticFields(
+  diagnostics: GenerateDiagnostics | undefined,
+): Partial<
+  Pick<
+    MetricsFieldsFor<"job_end">,
+    "compactionModel" | "maxTokens" | "stopReason" | "attempts"
+  >
+> {
+  if (!diagnostics) return {};
+  return {
+    ...(diagnostics.compactionModel !== undefined
+      ? { compactionModel: diagnostics.compactionModel }
+      : {}),
+    ...(diagnostics.maxTokens !== undefined
+      ? { maxTokens: diagnostics.maxTokens }
+      : {}),
+    stopReason: diagnostics.stopReason,
+    attempts: diagnostics.attempts,
+  };
 }
 
 function discardToJobEndReason(
@@ -1082,6 +1104,7 @@ export class JobController {
         ms,
         inputTokens: outcome.result.usage?.input ?? 0,
         outputTokens: outcome.result.usage?.output ?? 0,
+        ...diagnosticFields(outcome.diagnostics),
       });
       this.#observeUsage();
       return;
@@ -1095,6 +1118,7 @@ export class JobController {
         ms,
         inputTokens: 0,
         outputTokens: 0,
+        ...diagnosticFields(outcome.diagnostics),
       });
       this.#clearJob(job);
       if (outcome.reason === "model-unresolved") {
@@ -1111,6 +1135,7 @@ export class JobController {
         ms,
         inputTokens: 0,
         outputTokens: 0,
+        ...diagnosticFields(outcome.diagnostics),
       });
       this.#clearJob(job, "aborted");
       this.#noteFailure();
@@ -1137,6 +1162,7 @@ export class JobController {
       ms,
       inputTokens: 0,
       outputTokens: 0,
+      ...diagnosticFields(outcome.diagnostics),
     });
     if (
       reason === "truncated" &&

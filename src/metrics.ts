@@ -53,6 +53,15 @@ export const JOB_KINDS = [
   "rewrite-consolidate",
 ] as const;
 export const JOB_OUTCOMES = ["ready", "failed", "aborted", "skipped"] as const;
+export const JOB_STOP_REASONS = [
+  "stop",
+  "length",
+  "toolUse",
+  "error",
+  "aborted",
+  "pending",
+  "none",
+] as const;
 export const JOB_END_REASONS = [
   "ok",
   "auth",
@@ -100,6 +109,7 @@ export type GateReason = (typeof GATE_REASONS)[number];
 export type OverrideState = (typeof OVERRIDE_STATES)[number];
 export type JobKind = (typeof JOB_KINDS)[number];
 export type JobOutcome = (typeof JOB_OUTCOMES)[number];
+export type JobStopReason = (typeof JOB_STOP_REASONS)[number];
 export type JobEndReason = (typeof JOB_END_REASONS)[number];
 export type ApplyRoute = (typeof APPLY_ROUTES)[number];
 export type ApplySite = (typeof APPLY_SITES)[number];
@@ -110,8 +120,12 @@ type StringRule = {
   readonly kind: "string";
   readonly values?: readonly string[];
   readonly hash?: boolean;
+  readonly optional?: true;
 };
-type NumberRule = { readonly kind: "number" };
+type NumberRule = {
+  readonly kind: "number";
+  readonly optional?: true;
+};
 type FieldRule = StringRule | NumberRule;
 
 /**
@@ -141,6 +155,10 @@ const EVENT_FIELDS = {
     ms: { kind: "number" },
     inputTokens: { kind: "number" },
     outputTokens: { kind: "number" },
+    compactionModel: { kind: "string", optional: true },
+    maxTokens: { kind: "number", optional: true },
+    stopReason: { kind: "string", values: JOB_STOP_REASONS, optional: true },
+    attempts: { kind: "number", optional: true },
   },
   apply: {
     jobId: { kind: "string" },
@@ -178,9 +196,23 @@ export type MetricsEventName = keyof typeof EVENT_FIELDS;
 
 type FieldValue<F> = F extends { readonly kind: "number" } ? number : string;
 
+type RequiredFieldKeys<S> = {
+  [K in keyof S]: S[K] extends { readonly optional: true } ? never : K;
+}[keyof S];
+
+type OptionalFieldKeys<S> = {
+  [K in keyof S]: S[K] extends { readonly optional: true } ? K : never;
+}[keyof S];
+
 /** Fields accepted by `write(event, fields)` for one event name. */
 export type MetricsFieldsFor<E extends MetricsEventName> = {
-  readonly [K in keyof (typeof EVENT_FIELDS)[E]]: FieldValue<(typeof EVENT_FIELDS)[E][K]>;
+  readonly [K in RequiredFieldKeys<(typeof EVENT_FIELDS)[E]>]: FieldValue<
+    (typeof EVENT_FIELDS)[E][K]
+  >;
+} & {
+  readonly [K in OptionalFieldKeys<(typeof EVENT_FIELDS)[E]>]?: FieldValue<
+    (typeof EVENT_FIELDS)[E][K]
+  >;
 };
 
 export type MetricsEventFields = {
@@ -360,10 +392,12 @@ function validateFields(
 
   const validated: Record<string, string | number> = {};
   for (const key of allowed) {
-    if (!Object.prototype.hasOwnProperty.call(input, key)) {
+    const rule = schema[key];
+    const hasKey = Object.prototype.hasOwnProperty.call(input, key);
+    if (!hasKey || (rule.optional === true && input[key] === undefined)) {
+      if (rule.optional === true) continue;
       throw new MetricsError("missing-field", `${event} requires field "${key}"`);
     }
-    const rule = schema[key];
     const value = input[key];
     const subject = `${event}.${key}`;
     if (rule.kind === "number") {

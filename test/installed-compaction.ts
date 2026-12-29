@@ -4,9 +4,23 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const entryUrl = new URL(import.meta.resolve("@code-yeongyu/senpi"));
-const chunk = "./chunks/chunk-B5WEUWZO.js"; // Senpi 2026.12.13
-if (!readFileSync(entryUrl, "utf8").includes(`from"${chunk}"`)) {
-  throw new Error(`Installed Senpi does not import the expected compaction chunk: ${chunk}`);
+const entrySource = readFileSync(entryUrl, "utf8");
+const importedChunks = [...entrySource.matchAll(/from"(\.\/chunks\/[^"]+\.js)"/g)].map(
+  (match) => match[1]!,
+);
+let chunk: string | undefined;
+for (const candidate of importedChunks) {
+  const candidateText = readFileSync(new URL(candidate, entryUrl), "utf8");
+  if (
+    candidateText.includes("MERGED_COMPACTION_PROMPT_SYSTEM") &&
+    candidateText.includes("prepareCompaction")
+  ) {
+    chunk = candidate;
+    break;
+  }
+}
+if (!chunk) {
+  throw new Error("Installed Senpi does not import a compaction chunk");
 }
 
 const chunkUrl = new URL(chunk, entryUrl);
