@@ -807,8 +807,8 @@ function on(parsed) {
 function setMode(parsed) {
   const { root, options, positional } = context(parsed);
   const value = positional[1];
-  if (value !== "notes" && value !== "notes+manifest" && value !== "rewrite") {
-    throw usageError("mode needs exactly one value: notes, notes+manifest or rewrite");
+  if (value !== "notes" && value !== "notes+manifest" && value !== "rewrite" && value !== "cliff") {
+    throw usageError("mode needs exactly one value: notes, notes+manifest, rewrite or cliff");
   }
   const guard = settingsGuard(root);
   const configFile = safe(root, join(root, STATE_DIR, "config.json"));
@@ -836,7 +836,7 @@ function setMode(parsed) {
   const next = {
     ...config,
     mode: value,
-    ...(value === "notes+manifest" ? { manifest: true } : { manifest: false }),
+    ...(value === "notes+manifest" || value === "cliff" ? { manifest: true } : { manifest: false }),
   };
   if (options.dryRun) {
     console.log(`mode: dry-run would set mode=${value} in ${rel(root, configFile)}`);
@@ -966,7 +966,7 @@ function status(parsed) {
   }
 
   if (existsSync(stateDir)) {
-    const known = new Set(["config.json", "qualified.json", "receipts", "parked"]);
+    const known = new Set(["config.json", "qualified.json", "receipts", "parked", "offload"]);
     for (const entry of readdirSync(stateDir, { withFileTypes: true })) {
       if (known.has(entry.name)) {
         // With no extension anywhere, anything but retained metrics logs is
@@ -994,6 +994,37 @@ function status(parsed) {
   console.log(`qualified_versions=${readQualifiedVersions(root)}`);
   console.log(`residue=${residues.length === 0 ? "none" : residues.join(",")}`);
   console.log(`drift=${drift}`);
+  const cfgPath = join(stateDir, "config.json");
+  const cfg = existsSync(cfgPath) ? readJson(cfgPath) : null;
+  if (cfg && cfg.v2 && typeof cfg.v2 === "object") {
+    const v2 = cfg.v2;
+    const obs = v2.observation?.mode ?? "off";
+    const mv = v2.manifestVersion ?? 2;
+    const conv = v2.convergence?.enabled === true ? "on" : "off";
+    const traj = v2.trajectory ?? "off";
+    const arch = v2.archive?.enabled === true ? "on" : "off";
+    const defer = v2.cacheScheduling?.deferBoundaryWhileWarm === true ? "on" : "off";
+    const inBand = v2.cacheScheduling?.inBandSummary === true ? "on" : "off";
+    console.log(`v2=obs:${obs},manifest:v${mv},convergence:${conv},trajectory:${traj},archive:${arch},defer:${defer},inBand:${inBand}`);
+  }
+  const offloadRoot = join(stateDir, "offload");
+  if (existsSync(offloadRoot)) {
+    let sessions = 0;
+    let blobs = 0;
+    let totalBytes = 0;
+    for (const se of readdirSync(offloadRoot, { withFileTypes: true })) {
+      if (!se.isDirectory()) continue;
+      sessions += 1;
+      const bdir = join(offloadRoot, se.name, "blobs");
+      if (!existsSync(bdir)) continue;
+      for (const bf of readdirSync(bdir, { withFileTypes: true })) {
+        if (!bf.isFile()) continue;
+        blobs += 1;
+        try { totalBytes += statSync(join(bdir, bf.name)).size; } catch {}
+      }
+    }
+    console.log(`offload=sessions:${sessions},blobs:${blobs},bytes:${totalBytes}`);
+  }
   if (drift !== "none" || residues.length > 0) process.exitCode = 1;
 }
 
@@ -1186,6 +1217,15 @@ function report(parsed) {
   let input = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
+  let reasoningExhausted = 0;
+  let noReduction = 0;
+  let truncatedCount = 0;
+  let negativeReductions = 0;
+  let trajectoryPatched = 0;
+  let inBandUsed = 0;
+  let offloadedCount = 0;
+  let sawV2Event = false;
+  const escalation = { 1: 0, 2: 0, 3: 0 };
 
   for (const name of metricsFiles) {
     for (const event of readJsonLines(join(stateDir, name))) {
@@ -1195,6 +1235,34 @@ function report(parsed) {
         const after = Number(event.estimatedTokensAfter);
         if (Number.isFinite(before) && Number.isFinite(after)) {
           tokensSaved += Math.max(0, before - after);
+          if (after >= before) negativeReductions += 1;
+        }
+        if (event.trajectoryPatched === true) {
+          trajectoryPatched += 1;
+          sawV2Event = true;
+        }
+      } else if (event.event === "job_end") {
+        if (event.reason === "reasoning-exhausted") {
+          reasoningExhausted += 1;
+          sawV2Event = true;
+        }
+        if (event.reason === "no-reduction") {
+          noReduction += 1;
+          sawV2Event = true;
+        }
+        if (event.reason === "truncated") truncatedCount += 1;
+        if (event.escalationLevel === 1 || event.escalationLevel === 2 || event.escalationLevel === 3) {
+          escalation[event.escalationLevel] += 1;
+          sawV2Event = true;
+        }
+        if (event.inBandUsed === true) {
+          inBandUsed += 1;
+          sawV2Event = true;
+        }
+        const off = Number(event.offloadedCount);
+        if (Number.isFinite(off) && off > 0) {
+          offloadedCount += off;
+          sawV2Event = true;
         }
       } else if (event.event === "threshold_cross") {
         thresholdCrossings += 1;
@@ -1231,6 +1299,23 @@ function report(parsed) {
   console.log(`threshold_crossings=${thresholdCrossings}`);
   console.log(`builtin_compactions=${builtinCompactions}`);
   console.log(`cache_read_ratio=${ratio.toFixed(4)}`);
+  const reportCfgPath = join(stateDir, "config.json");
+  const reportCfg = existsSync(reportCfgPath) ? readJson(reportCfgPath) : null;
+  const hasV2Config = Boolean(reportCfg && typeof reportCfg === "object" && reportCfg.v2);
+  if (sawV2Event || hasV2Config || truncatedCount > 0 || negativeReductions > 0) {
+    const gatePass = truncatedCount === 0 && negativeReductions === 0 ? 1 : 0;
+    console.log(`reasoning_exhausted=${reasoningExhausted}`);
+    console.log(`no_reduction=${noReduction}`);
+    console.log(`truncated=${truncatedCount}`);
+    console.log(`negative_reductions=${negativeReductions}`);
+    console.log(`escalation_l1=${escalation[1]}`);
+    console.log(`escalation_l2=${escalation[2]}`);
+    console.log(`escalation_l3=${escalation[3]}`);
+    console.log(`trajectory_patched=${trajectoryPatched}`);
+    console.log(`in_band_used=${inBandUsed}`);
+    console.log(`offloaded_count=${offloadedCount}`);
+    console.log(`gate_4_3_pass=${gatePass}`);
+  }
 }
 
 /** @param {ReturnType<typeof parseArgs>} parsed */

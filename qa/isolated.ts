@@ -388,6 +388,9 @@ async function main(): Promise<void> {
       armDir: fs.mkdtempSync(path.join(root, "arm-AM-")),
       config: { mode: "notes+manifest", manifest: true, policy: {}, allowRpcInteractive: false },
     });
+    run("V2", {
+      armDir: fs.mkdtempSync(path.join(root, "arm-V2-")),
+    });
 
     const guard = guardCheck();
 
@@ -466,6 +469,10 @@ async function main(): Promise<void> {
     put("S12", s12?.pass === true, s12?.observable ?? "missing", s12?.details);
     const s21 = fromChild(children.AM, "S21");
     put("S21", s21?.pass === true, s21?.observable ?? "missing", s21?.details);
+    for (const id of ["S22", "S23", "S24", "S25"]) {
+      const sc = fromChild(children.V2, id);
+      put(id, sc?.pass === true, sc?.observable ?? `missing ${id}`, sc?.details);
+    }
 
     const c1 = children["C-omo-mod"];
     const c2 = children["C-mod-omo"];
@@ -508,11 +515,15 @@ async function main(): Promise<void> {
         children.AM?.pass === true &&
         s21?.pass === true &&
         !childFailed(children.AM),
+      V2:
+        children.V2?.pass === true &&
+        ["S22", "S23", "S24", "S25"].every((id) => scenarioMap[id]?.pass === true) &&
+        !childFailed(children.V2),
     };
 
     let allPass =
       Object.keys(armPass).every((arm) => armPass[arm]) &&
-      Array.from({ length: 21 }, (_, index) => `S${index + 1}`).every((id) => scenarioMap[id]?.pass === true) &&
+      Array.from({ length: 25 }, (_, index) => `S${index + 1}`).every((id) => scenarioMap[id]?.pass === true) &&
       Object.values(scenarioMap).every((scenario) => scenario.pass);
 
     for (const child of Object.values(children)) {

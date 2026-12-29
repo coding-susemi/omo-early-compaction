@@ -16,6 +16,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { NOTES_HEADER_RE, NOTES_SECTION_TITLES } from "../src/constants";
 import { computeEffectiveThreshold } from "../src/policy";
+import { createArchiveTools } from "../src/archive-tools";
+import { CacheStateTracker } from "../src/cache-state";
+import { appendAndAgeCliffLeaf, createCliffLeafNode, seedCliffGraph } from "../src/cliff-graph";
+import { runConvergence } from "../src/convergence";
+import { V2_RECOMMENDED_CONFIG } from "../src/feature-config";
+import { extractVerbatimManifestV3, sealVerbatimManifestV3, verifyVerbatimManifestV3 } from "../src/manifest-v3";
+import { planLiveContextEdits } from "../src/observation";
+import { OffloadStore } from "../src/offload-store";
+import { applyDecision, DEFAULTS as POLICY_DEFAULTS } from "../src/policy";
+import { analyzeSafeCuts, snapToSafeCut } from "../src/safe-cut";
+import { computeCompactionAccounting } from "../src/token-accounting";
+import { validateTrajectoryDelta } from "../src/trajectory";
 import { MANIFEST_HEADING, verifyVerbatimManifest } from "../src/verbatim-manifest";
 import { installIsolationClock, type IsolationClock } from "./isolation-clock";
 import { startSession, type ScriptedChat, type SessionKit } from "./session-kit";
@@ -1758,6 +1770,227 @@ async function armAM(worker: Worker): Promise<void> {
   });
 }
 
+async function armV2(worker: Worker): Promise<void> {
+  // S22: Live Stage A context_edit qualification (hybrid mode, non-mutating, secret-safe)
+  await worker.scenario("S22", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ec-s22-"));
+    try {
+      const store = new OffloadStore({ agentDir: dir, sessionId: "s22-sess" });
+      const rawBomb = `ERROR: boom at line 999\n${"log_payload_line=ok\n".repeat(1200)}sk-test-secret-canary-s22`;
+      const projectionEntries = [
+        { sourceEntry: { id: "u1", type: "message", message: { role: "user", content: [{ type: "text", text: "run build" }] } }, messages: [] },
+        { sourceEntry: { id: "t1", type: "message", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: rawBomb }] } }, messages: [] },
+        { sourceEntry: { id: "u2", type: "message", message: { role: "user", content: [{ type: "text", text: "check status" }] } }, messages: [] },
+        { sourceEntry: { id: "a2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, messages: [] },
+      ];
+      const drafts = planLiveContextEdits({
+        projectionEntries,
+        cacheState: "cold",
+        usageTokens: 60_000,
+        contextWindow: 100_000,
+        minChars: 2_400,
+        keepRecentTurns: 1,
+        keepRecentMinTokens: 1,
+        stageAMaskRatio: 0.55,
+        batchMinSavingsTokens: 1_000,
+        offload: (raw, meta) => store.write("obs", raw, meta),
+      });
+      if (drafts.length !== 1) throw new Error(`S22: expected 1 context_edit draft, got ${drafts.length}`);
+      const stub = drafts[0]!.replacement.content[0].text;
+      if (stub.includes("sk-test-secret-canary-s22")) throw new Error("S22: secret leaked in context_edit stub");
+      if (stub.length >= rawBomb.length * 0.35) throw new Error("S22: insufficient Stage A reduction");
+      if ((projectionEntries[1]!.sourceEntry.message as { content: Array<{ text: string }> }).content[0]!.text !== rawBomb) {
+        throw new Error("S22: source message was mutated in place");
+      }
+      worker.artifacts.s22 = { drafts: drafts.length, rawChars: rawBomb.length, stubChars: stub.length };
+      return `S22 ok: 1 context_edit draft, ${rawBomb.length} -> ${stub.length} chars, secret-free, non-mutating`;
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // S23: CliffCompaction 5-cycle no-recompaction + lazy exposure:"search" ec_grep/ec_expand + restart + isolation
+  await worker.scenario("S23", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ec-s23-"));
+    try {
+      const storeA = new OffloadStore({ agentDir: dir, sessionId: "s23-session-a" });
+      const obsSaved = storeA.write("obs", "Build succeeded after patching src/alpha.ts with token_marker_23", { tool: "bash", isError: false });
+      if (!obsSaved.ok) throw new Error("S23: obs offload write failed");
+
+      let graph = seedCliffGraph({ contextWindow: 8_000, pinnedTaskIntent: "Keep s23 intent" });
+      for (let i = 1; i <= 5; i++) {
+        const leaf = createCliffLeafNode({
+          spanIndex: i,
+          firstSpanEntryId: `s${i}`,
+          lastSpanEntryId: `e${i}`,
+          createdAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+          summary: `Leaf ${i} ${"detail ".repeat(180)}`,
+          sourceTokens: 5_000,
+          offloadHandles: i === 1 ? [obsSaved.handle] : [],
+        });
+        graph = appendAndAgeCliffLeaf(graph, leaf, storeA);
+      }
+      if (graph.nodes.length !== 5) throw new Error(`S23: expected 5 cliff nodes, got ${graph.nodes.length}`);
+      const archived = graph.nodes.filter((n) => n.state === "archived" && n.archiveHandle);
+      if (archived.length === 0) throw new Error("S23: expected aged cliff leaves to be archived");
+
+      // Simulated restart: fresh OffloadStore instance reads archived cliff_* and obs_* blobs
+      const storeARestart = new OffloadStore({ agentDir: dir, sessionId: "s23-session-a" });
+      if (!storeARestart.read(obsSaved.handle).ok) throw new Error("S23: obs blob unreadable after restart");
+      if (!storeARestart.read(archived[0]!.archiveHandle!).ok) throw new Error("S23: cliff blob unreadable after restart");
+
+      // Cross-session and traversal rejection
+      const storeB = new OffloadStore({ agentDir: dir, sessionId: "s23-session-b" });
+      if (storeB.read(obsSaved.handle).ok) throw new Error("S23: cross-session read succeeded");
+      if (storeARestart.read("../etc/passwd").ok) throw new Error("S23: path traversal read succeeded");
+
+      // Verify lazy exposure:"search" tool contracts
+      const tools = createArchiveTools({ isEnabled: () => true });
+      for (const tool of tools) {
+        const rec = tool as unknown as Record<string, unknown>;
+        if (rec.exposure !== "search") throw new Error(`S23: tool ${String(rec.name)} missing exposure:'search'`);
+        if ("promptSnippet" in rec || "promptGuidelines" in rec) throw new Error(`S23: tool ${String(rec.name)} leaked prompt metadata`);
+      }
+      worker.artifacts.s23 = { nodes: graph.nodes.length, archived: archived.length, tools: tools.map((t) => t.name) };
+      return `S23 ok: 5 cliff leaves (${archived.length} archived), restart read ok, cross-session/traversal blocked, lazy search tools ok`;
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // S24: P0-2 safe-cut snap + P0-3 accounting + P1-2 L3 convergence + P2-1 Trajectory Patch & re-sealed v3 manifest
+  await worker.scenario("S24", async () => {
+    const entries: Array<{ id: string; type: string; message?: { role: string; content: Array<{ type: string; id?: string; text?: string }>; toolCallId?: string } }> = [
+      { id: "u0", type: "message", message: { role: "user", content: [{ type: "text", text: "Do 8 tool calls" }] } },
+      {
+        id: "a1",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: Array.from({ length: 8 }, (_, i) => ({ type: "toolCall", id: `c${i}` })),
+        },
+      },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `r${i}`,
+        type: "message",
+        message: { role: "toolResult", toolCallId: `c${i}`, content: [{ type: "text", text: "ok" }] },
+      })),
+    ];
+    const analysis = analyzeSafeCuts(entries as unknown as Parameters<typeof analyzeSafeCuts>[0]);
+    const snapped = snapToSafeCut(analysis, 5, {
+      keepRecentEff: 1_000,
+      contextWindow: 100_000,
+      isSpanMessage: (e) => e.type === "message",
+      estimateEntryTokens: () => 200,
+    });
+    if (!snapped.ok || snapped.index !== 1) throw new Error(`S24: expected backward snap to index 1, got ${JSON.stringify(snapped)}`);
+
+    const t0 = performance.now();
+    const conv = await runConvergence({
+      kind: "notes",
+      spanMessages: [{ role: "user", content: [{ type: "text", text: "work ".repeat(400) }], timestamp: 1 }] as unknown as Parameters<typeof runConvergence>[0]["spanMessages"],
+      replacedTokens: 6_000,
+      maxTokens: 1_024,
+      fitsLevel1: true,
+      maxLlmCalls: V2_RECOMMENDED_CONFIG.convergence.maxLlmCalls,
+      remainingMs: () => 60_000,
+      allowLevel3Fallback: true,
+      inheritedTaskIntent: "Complete v2 qualification",
+      runDirect: async () => ({ status: "error", reason: "truncated" }),
+      runChunk: async () => ({ status: "error", reason: "truncated" }),
+      runReduce: async () => ({ status: "error", reason: "truncated" }),
+      assembleFullSummary: (b) => b,
+    });
+    const l3Ms = performance.now() - t0;
+    if (conv.status !== "ok" || conv.escalationLevel !== 3 || l3Ms >= 50) {
+      throw new Error(`S24: L3 convergence failed or slow: status=${conv.status} level=${conv.escalationLevel} ms=${l3Ms.toFixed(1)}`);
+    }
+
+    const mv3 = extractVerbatimManifestV3([
+      { role: "user", content: "Never break schema 1." },
+      { role: "assistant", content: "Modified C:\\repo\\src\\a.ts" },
+    ]);
+    const traj = validateTrajectoryDelta({
+      branch: [
+        { id: "e1", type: "message", message: { role: "user", content: "initial task" } },
+        { id: "e2", type: "message", message: { role: "user", content: "Always keep compatibility with legacy config." } },
+      ],
+      branchTailId: "e1",
+      summary: "Base summary text\n\n## Verbatim Manifest\n- keep",
+      manifestV3: mv3,
+      replacedTokens: 4_000,
+      appendedTokens: 200,
+      staleAllowance: 2_000,
+      mode: "patch",
+    });
+    if (traj.action !== "patch") throw new Error(`S24: expected trajectory patch, got ${traj.action}`);
+    const sealed = sealVerbatimManifestV3(mv3, { sessionId: "s24", spanIndex: 1, notesText: traj.patchedBaseSummary });
+    if (!verifyVerbatimManifestV3(sealed).ok) throw new Error("S24: re-sealed v3 manifest failed verification");
+
+    const acct = computeCompactionAccounting({
+      previousSummaryTokens: 500,
+      spanTokens: 5_000,
+      keptTokens: 2_000,
+      projectedTokensBefore: 7_500,
+      newSummaryTokens: 1_200,
+    });
+    if (!acct.beneficial || acct.estimatedTokensAfter >= 7_500) throw new Error("S24: accounting failed positive reduction");
+
+    worker.artifacts.s24 = { snappedIndex: snapped.index, l3Ms: Number(l3Ms.toFixed(2)), escalationLevel: conv.escalationLevel, patched: true, sealedOk: true };
+    return `S24 ok: snap=1, L3=${l3Ms.toFixed(1)}ms, trajectory patched + v3 re-sealed, positive reduction ok`;
+  });
+
+  // S25: P2-3 warm-boundary deferral vs threshold 0ms priority (Gemini short TTL)
+  await worker.scenario("S25", async () => {
+    let nowMs = 1_700_000_000_000;
+    const tracker = new CacheStateTracker({ now: () => nowMs });
+    const geminiModel = { provider: "google", id: "gemini-2.5-pro", api: "google-generative-ai", baseUrl: "https://generativelanguage.googleapis.com" };
+    tracker.observeRequest({ model: geminiModel });
+    tracker.observeMessageEnd({ role: "assistant", usage: { input: 500, output: 100, cacheRead: 20_000, cacheWrite: 0 } });
+    tracker.observeResponse();
+    const rem = tracker.remainingWarmMs(geminiModel);
+    const warmState = tracker.state(geminiModel);
+    if (warmState !== "warm" || rem === null || rem <= 0) {
+      throw new Error(`S25: expected warm Gemini cache with remainingWarmMs>0, got state=${warmState} rem=${String(rem)}`);
+    }
+    const baseInput = {
+      contextWindow: 100_000,
+      promptTokens: 0,
+      lastYield: { savedTokens: 50_000, tokensBefore: 70_000 },
+      jobReady: true,
+      tokensAppendedAfterCut: 0,
+      effectiveKeepRecentTokens: 8_000,
+      anchorValid: true,
+      fingerprintValid: true,
+      estimatedTokensAfter: 20_000,
+      idle: true,
+      hasPendingMessages: false,
+      compacting: false,
+      now: nowMs,
+      permission: { lastPromptAt: null, lastAgentSettledAt: nowMs, lastDraftAt: null },
+      todoRestorePending: false,
+      runEnd: { aborted: false, willRetry: false },
+      lastAssistantStopReason: "stop" as const,
+      growthSinceAppliedTokens: 50_000,
+      cacheRemainingWarmMs: rem,
+      deferBoundaryWhileWarm: true,
+      warmBoundaryMaxDeferMs: 360_000,
+      config: POLICY_DEFAULTS,
+    };
+    const deferred = applyDecision({ ...baseInput, contextTokens: 48_000, site: "agent_settled", cache: "warm" });
+    if (deferred !== "none") throw new Error(`S25: expected warm boundary deferral ('none'), got ${deferred}`);
+    const noDefer = applyDecision({ ...baseInput, contextTokens: 48_000, site: "agent_settled", cache: "warm", deferBoundaryWhileWarm: false });
+    if (noDefer !== "boundary") throw new Error(`S25: expected immediate 'boundary' without deferral, got ${noDefer}`);
+    const urgent = applyDecision({ ...baseInput, contextTokens: 56_000, site: "agent_settled", cache: "warm" });
+    if (urgent !== "threshold") throw new Error(`S25: expected immediate 'threshold' priority (0ms), got ${urgent}`);
+    const cold = applyDecision({ ...baseInput, contextTokens: 48_000, site: "timer", cache: "cold", cacheRemainingWarmMs: 0 });
+    if (cold !== "cold") throw new Error(`S25: expected 'cold' apply after wake, got ${cold}`);
+
+    worker.artifacts.s25 = { remainingWarmMs: rem, deferred, noDefer, urgent, cold };
+    return `S25 ok: Gemini warm rem=${rem}ms held boundary (${deferred}), threshold=${urgent}, coldWake=${cold}`;
+  });
+}
+
 async function openStockSessionFile(worker: Worker, file: string): Promise<void> {
   await worker.scenario("S8-open", async () => {
     let kit: SessionKit | undefined;
@@ -1843,6 +2076,9 @@ async function main(): Promise<void> {
         break;
       case "AM":
         await armAM(worker);
+        break;
+      case "V2":
+        await armV2(worker);
         break;
       case "S8-OPEN":
         if (!cfg.s8SessionFile) throw new Error("S8-OPEN needs s8SessionFile");

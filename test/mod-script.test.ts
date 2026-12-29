@@ -712,3 +712,65 @@ test("report prints zeros when metrics and the compaction log are absent", () =>
     "cache_read_ratio=0.0000",
   ]);
 });
+
+test("mode cliff enables manifest and status whitelists offload dir without residue", () => {
+  const agent = tempAgent();
+  const modeRes = runCli(["mode", "cliff", "--agent-dir", agent]);
+  expect(modeRes.status, modeRes.stderr).toBe(0);
+  const cfg = JSON.parse(readFileSync(join(agent, "early-compaction", "config.json"), "utf8"));
+  expect(cfg.mode).toBe("cliff");
+  expect(cfg.manifest).toBe(true);
+
+  mkdirSync(join(agent, "extensions"), { recursive: true });
+  writeFileSync(join(agent, "extensions", "early-compaction.js"), "// active", "utf8");
+  mkdirSync(join(agent, "early-compaction", "offload"), { recursive: true });
+  const status = runCli(["status", "--agent-dir", agent]);
+  expect(status.stdout).not.toContain("state/offload");
+});
+
+test("status reports v2 flags + offload usage and report surfaces numeric v2 counters", () => {
+  const agent = tempAgent();
+  const stateDir = join(agent, "early-compaction");
+  mkdirSync(join(stateDir, "offload", "deadbeef0123", "blobs"), { recursive: true });
+  writeFileSync(join(stateDir, "offload", "deadbeef0123", "blobs", "obs_0001_aaaaaaaaaaaa.txt"), "hello-offload", "utf8");
+  writeFileSync(
+    join(stateDir, "config.json"),
+    JSON.stringify({
+      schema: 1,
+      mode: "cliff",
+      manifest: true,
+      v2: {
+        observation: { mode: "summary" },
+        manifestVersion: 3,
+        convergence: { enabled: true },
+        trajectory: "patch",
+        archive: { enabled: true },
+        cacheScheduling: { deferBoundaryWhileWarm: true, inBandSummary: false },
+      },
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    join(stateDir, "metrics.jsonl"),
+    [
+      JSON.stringify({ event: "job_end", reason: "reasoning-exhausted", escalationLevel: 3, inBandUsed: true, offloadedCount: 2 }),
+      JSON.stringify({ event: "apply", result: "ok", route: "boundary", tokensBefore: 10000, estimatedTokensAfter: 3000, trajectoryPatched: true }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const st = runCli(["status", "--agent-dir", agent]);
+  expect(st.stdout).toContain("v2=obs:summary,manifest:v3,convergence:on,trajectory:patch,archive:on,defer:on,inBand:off");
+  expect(st.stdout).toContain("offload=sessions:1,blobs:1,bytes:13");
+
+  const rep = runCli(["report", "--agent-dir", agent]);
+  expect(rep.status, rep.stderr).toBe(0);
+  for (const line of rep.stdout.trim().split(/\r?\n/)) {
+    expect(line).toMatch(/^[a-z][a-z0-9_.]*=-?\d+(?:\.\d+)?$/);
+  }
+  expect(rep.stdout).toContain("reasoning_exhausted=1");
+  expect(rep.stdout).toContain("escalation_l3=1");
+  expect(rep.stdout).toContain("trajectory_patched=1");
+  expect(rep.stdout).toContain("in_band_used=1");
+  expect(rep.stdout).toContain("offloaded_count=2");
+  expect(rep.stdout).toContain("gate_4_3_pass=1");
+});
