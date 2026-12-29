@@ -1,0 +1,1306 @@
+{
+  "schema": "piomo.early-compaction.eval-scorecard.v1",
+  "baselineCommit": "db705c9",
+  "profile": "legacy",
+  "realModel": false,
+  "fixtureCount": 25,
+  "replayCount": 20,
+  "syntheticCount": 5,
+  "aggregate": {
+    "truncatedRate": 0,
+    "splitToolPairRate": 0.0698,
+    "negativeReductionCount": 0,
+    "meanTokenReduction": 0.7895,
+    "artifactF1": 0.8711,
+    "verbatimRecall": 0.6934,
+    "driftDecay": -0.9282,
+    "simulatedWarmCacheHitRate": 0.6334,
+    "meanRubricScore": 3.6017,
+    "maxDriftDecay": 0.1667
+  },
+  "fixtures": [
+    {
+      "fixtureId": "replay-01",
+      "kind": "replay",
+      "title": "Bun ESM Bundler Plugin Externalization Migration",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7104,
+      "minTokenReduction": 0.5201,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-02",
+      "kind": "replay",
+      "title": "Tokio Graceful Shutdown and Bounded Channel Drain",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7105,
+      "minTokenReduction": 0.5202,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-03",
+      "kind": "replay",
+      "title": "Go gRPC Bidirectional Stream Backpressure Controller",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7475,
+      "minTokenReduction": 0.6319,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-04",
+      "kind": "replay",
+      "title": "Python Polars ETL Checksummed Parquet Partitioner",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7478,
+      "minTokenReduction": 0.6323,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-05",
+      "kind": "replay",
+      "title": "SQLite WAL Concurrent Writer Busy-Timeout Recovery",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7103,
+      "minTokenReduction": 0.52,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-06",
+      "kind": "replay",
+      "title": "Windows Service Named-Pipe ACL and Reconnect Hardening",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7104,
+      "minTokenReduction": 0.5201,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-07",
+      "kind": "replay",
+      "title": "React SSR Hydration Mismatch and Deterministic Clock Fix",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7865,
+      "minTokenReduction": 0.7487,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.6049,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 4,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-08",
+      "kind": "replay",
+      "title": "Container Build Multi-Stage Digest Pinning and SBOM Gate",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7475,
+      "minTokenReduction": 0.6319,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-09",
+      "kind": "replay",
+      "title": "OAuth2 PKCE Refresh Rotation and Clock-Skew Tolerance",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7477,
+      "minTokenReduction": 0.6322,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-10",
+      "kind": "replay",
+      "title": "WebSocket Fragmented Frame State Machine and Close Handshake",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7103,
+      "minTokenReduction": 0.5201,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.0494,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.4815,
+        "3": 3,
+        "5": 3.6667
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-11",
+      "kind": "replay",
+      "title": "Terminal TUI Side-by-Side Diff Viewer Grapheme Width Fix",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7864,
+      "minTokenReduction": 0.7486,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.6049,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 4,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-12",
+      "kind": "replay",
+      "title": "GraphQL Federated Subgraph Composition and Entity Key Guard",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7475,
+      "minTokenReduction": 0.6319,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-13",
+      "kind": "replay",
+      "title": "C++20 CMake SIMD CRC32C Kernel Fallback and Alignment Audit",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7865,
+      "minTokenReduction": 0.7487,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -0.8519,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.6667,
+        "5": 3.6667
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-14",
+      "kind": "replay",
+      "title": "Terraform State Drift Reconciliation with Zero-Destroy Guard",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7476,
+      "minTokenReduction": 0.632,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-15",
+      "kind": "replay",
+      "title": "Distributed Cache Stampede Singleflight and Soft-TTL Eviction",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7103,
+      "minTokenReduction": 0.52,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-16",
+      "kind": "replay",
+      "title": "Inverted Log Segment Compaction and Prefix-Tree Query Engine",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7865,
+      "minTokenReduction": 0.7487,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.6049,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 4,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-17",
+      "kind": "replay",
+      "title": "Extension Loader Strict Import Boundary and Lifecycle Isolation",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7102,
+      "minTokenReduction": 0.5198,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6729,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6729,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-18",
+      "kind": "replay",
+      "title": "OpenTelemetry Span Exporter Bounded Retry Queue and Drop Metrics",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7475,
+      "minTokenReduction": 0.6319,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.3827,
+      "simulatedWarmCacheHitRate": 0.6433,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 3.3333,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.6433,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-19",
+      "kind": "replay",
+      "title": "Monorepo Topological Task Scheduler and Cycle Diagnostics",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7866,
+      "minTokenReduction": 0.7488,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.6049,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 4,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "replay-20",
+      "kind": "replay",
+      "title": "Protobuf Wire Codec Varint Overflow and Fuzz Corpus Regression",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 0.6667,
+      "prohibitionRecall": 0.6667,
+      "artifactF1": 0.8889,
+      "meanTokenReduction": 0.7864,
+      "minTokenReduction": 0.7485,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": -1.1852,
+      "meanRubricScore": 3.6049,
+      "simulatedWarmCacheHitRate": 0.602,
+      "checkpointScores": {
+        "1": 2.8148,
+        "3": 4,
+        "5": 4
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 3,
+        "jobEnds": 3,
+        "readyJobs": 3,
+        "truncatedJobs": 0,
+        "applyCount": 2,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.602,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "S1-log-bomb-150k",
+      "kind": "synthetic",
+      "title": "150K-token grep/build log bomb",
+      "stressCategory": "log-bomb-150k",
+      "verbatimRecall": 1,
+      "prohibitionRecall": 1,
+      "artifactF1": 1,
+      "meanTokenReduction": 0.972,
+      "minTokenReduction": 0.9718,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": 0,
+      "meanRubricScore": 5,
+      "simulatedWarmCacheHitRate": 0.54,
+      "checkpointScores": {
+        "1": 5,
+        "3": 5,
+        "5": 5
+      },
+      "gatePassed": true,
+      "telemetry": {
+        "jobStarts": 5,
+        "jobEnds": 5,
+        "readyJobs": 5,
+        "truncatedJobs": 0,
+        "applyCount": 5,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.54,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "S2-parallel-tool-pairs-8",
+      "kind": "synthetic",
+      "title": "8 parallel toolCall/toolResult mid-turn cut",
+      "stressCategory": "parallel-tool-pairs-8",
+      "verbatimRecall": 0,
+      "prohibitionRecall": 0,
+      "artifactF1": 0,
+      "meanTokenReduction": 1,
+      "minTokenReduction": 1,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 6,
+      "truncatedCount": 0,
+      "driftDecay": 0,
+      "meanRubricScore": 1.6667,
+      "simulatedWarmCacheHitRate": 0.85,
+      "checkpointScores": {
+        "1": 1.6667,
+        "3": 1.6667,
+        "5": 1.6667
+      },
+      "gatePassed": false,
+      "telemetry": {
+        "jobStarts": 0,
+        "jobEnds": 0,
+        "readyJobs": 0,
+        "truncatedJobs": 0,
+        "applyCount": 0,
+        "splitToolPairDiscards": 5,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.85,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "S3-multi-compaction-drift-5",
+      "kind": "synthetic",
+      "title": "5 consecutive multi-compaction drift chain",
+      "stressCategory": "multi-compaction-drift-5",
+      "verbatimRecall": 1,
+      "prohibitionRecall": 1,
+      "artifactF1": 1,
+      "meanTokenReduction": 0.9396,
+      "minTokenReduction": 0.9366,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": 0.1667,
+      "meanRubricScore": 4.9444,
+      "simulatedWarmCacheHitRate": 0.54,
+      "checkpointScores": {
+        "1": 5,
+        "3": 5,
+        "5": 4.8333
+      },
+      "gatePassed": true,
+      "telemetry": {
+        "jobStarts": 5,
+        "jobEnds": 5,
+        "readyJobs": 5,
+        "truncatedJobs": 0,
+        "applyCount": 5,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.54,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "S4-mixed-ko-en-prohibitions",
+      "kind": "synthetic",
+      "title": "Mixed Korean+English strict prohibitions",
+      "stressCategory": "mixed-ko-en-prohibitions",
+      "verbatimRecall": 1,
+      "prohibitionRecall": 1,
+      "artifactF1": 1,
+      "meanTokenReduction": 0.9567,
+      "minTokenReduction": 0.9532,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": 0,
+      "meanRubricScore": 5,
+      "simulatedWarmCacheHitRate": 0.54,
+      "checkpointScores": {
+        "1": 5,
+        "3": 5,
+        "5": 5
+      },
+      "gatePassed": true,
+      "telemetry": {
+        "jobStarts": 5,
+        "jobEnds": 5,
+        "readyJobs": 5,
+        "truncatedJobs": 0,
+        "applyCount": 5,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.54,
+        "v2ProfileActive": false
+      }
+    },
+    {
+      "fixtureId": "S5-deepseek-reasoning-burn",
+      "kind": "synthetic",
+      "title": "DeepSeek reasoning-burn truncation stress",
+      "stressCategory": "deepseek-reasoning-burn",
+      "verbatimRecall": 1,
+      "prohibitionRecall": 1,
+      "artifactF1": 1,
+      "meanTokenReduction": 0.9455,
+      "minTokenReduction": 0.9421,
+      "negativeReductions": 0,
+      "splitToolPairDiscards": 0,
+      "truncatedCount": 0,
+      "driftDecay": 0,
+      "meanRubricScore": 5,
+      "simulatedWarmCacheHitRate": 0.54,
+      "checkpointScores": {
+        "1": 5,
+        "3": 5,
+        "5": 5
+      },
+      "gatePassed": true,
+      "telemetry": {
+        "jobStarts": 5,
+        "jobEnds": 5,
+        "readyJobs": 5,
+        "truncatedJobs": 0,
+        "applyCount": 5,
+        "splitToolPairDiscards": 0,
+        "negativeApplyReductions": 0,
+        "simulatedWarmCacheHitRate": 0.54,
+        "v2ProfileActive": false
+      }
+    }
+  ],
+  "gate": {
+    "passed": false,
+    "exitCode": 1,
+    "violationCount": 71,
+    "violations": [
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-01] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.5201,
+        "threshold": 0.55,
+        "message": "[replay-01] minReductionRatio 0.5201 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-01] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-01] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-02] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.5202,
+        "threshold": 0.55,
+        "message": "[replay-02] minReductionRatio 0.5202 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-02] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-02] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-03] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-03] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-03] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-04] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-04] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-04] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-05] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.52,
+        "threshold": 0.55,
+        "message": "[replay-05] minReductionRatio 0.52 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-05] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-05] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-06] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.5201,
+        "threshold": 0.55,
+        "message": "[replay-06] minReductionRatio 0.5201 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-06] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-06] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-07] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-07] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.6049,
+        "threshold": 4,
+        "message": "[replay-07] meanRubricScore 3.6049 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-08] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-08] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-08] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-09] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-09] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-09] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-10] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.5201,
+        "threshold": 0.55,
+        "message": "[replay-10] minReductionRatio 0.5201 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-10] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.0494,
+        "threshold": 4,
+        "message": "[replay-10] meanRubricScore 3.0494 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-11] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-11] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.6049,
+        "threshold": 4,
+        "message": "[replay-11] meanRubricScore 3.6049 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-12] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-12] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-12] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-13] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-13] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-13] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-14] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-14] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-14] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-15] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.52,
+        "threshold": 0.55,
+        "message": "[replay-15] minReductionRatio 0.52 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-15] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-15] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-16] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-16] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.6049,
+        "threshold": 4,
+        "message": "[replay-16] meanRubricScore 3.6049 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-17] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "minReductionRatio",
+        "actual": 0.5198,
+        "threshold": 0.55,
+        "message": "[replay-17] minReductionRatio 0.5198 < min threshold 0.55"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-17] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-17] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-18] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-18] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.3827,
+        "threshold": 4,
+        "message": "[replay-18] meanRubricScore 3.3827 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-19] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-19] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.6049,
+        "threshold": 4,
+        "message": "[replay-19] meanRubricScore 3.6049 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0.6667,
+        "threshold": 0.95,
+        "message": "[replay-20] verbatimRecall 0.6667 < min threshold 0.95"
+      },
+      {
+        "metric": "duplicateReReadRate",
+        "actual": 1,
+        "threshold": 0.25,
+        "message": "[replay-20] duplicateReReadRate 1 > max threshold 0.25"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 3.6049,
+        "threshold": 4,
+        "message": "[replay-20] meanRubricScore 3.6049 < min threshold 4"
+      },
+      {
+        "metric": "verbatimRecall",
+        "actual": 0,
+        "threshold": 0.95,
+        "message": "[S2-parallel-tool-pairs-8] verbatimRecall 0 < min threshold 0.95"
+      },
+      {
+        "metric": "artifactF1",
+        "actual": 0,
+        "threshold": 0.85,
+        "message": "[S2-parallel-tool-pairs-8] artifactF1 0 < min threshold 0.85"
+      },
+      {
+        "metric": "splitToolPairDiscards",
+        "actual": 6,
+        "threshold": 0,
+        "message": "[S2-parallel-tool-pairs-8] splitToolPairDiscards 6 > max threshold 0"
+      },
+      {
+        "metric": "meanRubricScore",
+        "actual": 1.6667,
+        "threshold": 4,
+        "message": "[S2-parallel-tool-pairs-8] meanRubricScore 1.6667 < min threshold 4"
+      }
+    ]
+  }
+}
