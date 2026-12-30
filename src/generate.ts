@@ -84,6 +84,8 @@ import { OffloadStore } from "./offload-store";
 import { computeCompactionAccounting, type StructuralYield } from "./token-accounting";
 import type { JobKind } from "./policy";
 import type { PreparedSource } from "./prepare";
+import type { SnapCompactDescriptor } from "./snapcompact/plan";
+import { SNAPCOMPACT_CUSTOM_TYPE } from "./snapcompact/project";
 import {
   DEFAULT_MANIFEST_MAX_CHARS,
   boundVerbatimManifest,
@@ -185,6 +187,7 @@ OUTPUT FORMAT: Emit only these five Markdown sections in this order. Do not emit
 
 /** Structured details written into the compaction entry. */
 export interface EarlyCompactionDetails {
+  readonly snapcompact?: SnapCompactDescriptor;
   schema: typeof SUMMARY_SCHEMA;
   taskIntent?: string;
   origin: typeof DETAILS_ORIGIN;
@@ -256,6 +259,7 @@ export interface GenerateCompactionSettings {
 /** The extension context surface this module needs. */
 export interface GenerateContext {
   model?: Model<Api> | undefined;
+  getImageSettings?(): { blockImages: boolean };
   getCompactionSettings(): GenerateCompactionSettings | undefined;
   getCompactionModel?(): Model<Api> | undefined;
   modelRegistry: GenerateModelRegistry;
@@ -924,7 +928,11 @@ export async function generateCompaction(
     };
 
     // Opt-in in-band prefix-exact summary reuse (strict 7-condition gate; excluded for cliff-leaf).
-    const wantInBand = input.v2?.cacheScheduling.inBandSummary === true;
+    const wantInBand = input.v2?.cacheScheduling.inBandSummary === true &&
+      !(source.prefixMessagesToCut ?? source.spanMessages).some(message =>
+        (message.role === "custom" && message.customType === SNAPCOMPACT_CUSTOM_TYPE) ||
+        (message.role === "compactionSummary" && typeof message.details === "object" &&
+          message.details !== null && "snapcompact" in message.details));
     let inBandSucceeded = false;
     if (
       wantInBand &&

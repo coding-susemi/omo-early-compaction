@@ -11,6 +11,7 @@
  *   - an offline provider whose chat and summary responses are scripted.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,11 +50,43 @@ export interface ScriptedChat {
   defer?: boolean;
 }
 
+export interface OutboundContentBlockRecord {
+  readonly type: string;
+  readonly mimeType?: string;
+  readonly byteLength?: number;
+  readonly sha256?: string;
+}
+
+export interface OutboundBlockSummary {
+  readonly total: number;
+  readonly byType: Readonly<Record<string, number>>;
+  readonly mimeTypes: readonly string[];
+  readonly binarySha256s: readonly string[];
+}
+
+export interface ProviderRequestMessageRecord {
+  role: string;
+  text: string;
+  readonly blocks: readonly OutboundContentBlockRecord[];
+}
+
 export interface ProviderRequestRecord {
   call: number;
   kind: "chat" | "summary";
   systemPrompt: string;
-  messages: Array<{ role: string; text: string }>;
+  messages: ProviderRequestMessageRecord[];
+  readonly blockSummary: OutboundBlockSummary;
+}
+
+export interface SessionKitModelSpec {
+  readonly provider: string;
+  readonly id: string;
+  readonly api: string;
+  readonly name?: string;
+  readonly input?: readonly ("text" | "image")[];
+  readonly baseUrl?: string;
+  readonly contextWindow?: number;
+  readonly maxTokens?: number;
 }
 
 export interface CompactionEventRecord {
@@ -110,6 +143,10 @@ export interface SessionKitOptions {
   failSummaryCalls?: number[];
   /** Summary call indexes held open until releaseSummary(). */
   deferSummaryCalls?: number[];
+  /** Extra offline provider/model specs registered alongside the default offline models. */
+  extraModels?: readonly SessionKitModelSpec[];
+  /** Initial model override selected from registered providers/extraModels. */
+  initialModel?: { readonly provider: string; readonly id: string };
 }
 
 export interface UiRecorder {
@@ -159,7 +196,7 @@ export interface SessionKit {
   readonly session: any;
   readonly ui: UiRecorder;
   readonly ctx: any;
-  prompt(text: string): Promise<void>;
+  prompt(text: string, promptOptions?: Parameters<AgentSession["prompt"]>[1]): Promise<void>;
   /** Append scripted chat responses (text + usage) for subsequent prompts. */
   scriptChat(entries: ScriptedChat[]): void;
   /** The most recent chat request the provider received. */
@@ -182,6 +219,8 @@ export interface SessionKit {
   readCompactionLog(event: string): Promise<any[]>;
   /** Emit one extension event through the live runner. */
   emit(type: string, payload?: Record<string, unknown>): Promise<unknown>;
+  /** Switch the live session model (triggers real model_select hooks). */
+  setModel(provider: string, id: string): Promise<void>;
   /** In-process reload; the probe captures the new extension context. */
   reload(): Promise<unknown>;
   /** Instrumented counters for the real AgentSession/SessionManager calls. */
@@ -293,6 +332,135 @@ function installRealCallInstrumentation(AgentSession: { prototype: any }, Sessio
   );
 }
 
+const DATA_URI_BASE64_RE = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/i;
+const BINARY_BLOCK_TYPES: ReadonlySet<string> = new Set(["image", "audio", "video", "file"]);
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function parseBase64DataUri(value: string): { readonly bytes: Buffer; readonly mimeType: string } | undefined {
+  const match = DATA_URI_BASE64_RE.exec(value.trim());
+  if (!match) return undefined;
+  const mimeType = match[1]?.trim();
+  const encoded = match[2]?.replace(/\s+/g, "");
+  if (!mimeType || !encoded) return undefined;
+  return { bytes: Buffer.from(encoded, "base64"), mimeType };
+}
+
+function extractBinaryPayload(
+  type: string,
+  record: Record<string, unknown>,
+): { readonly bytes: Uint8Array; readonly mimeType?: string } | undefined {
+  const explicitMime = nonEmptyString(record.mimeType);
+  if (record.data instanceof Uint8Array) {
+    return { bytes: record.data, ...(explicitMime ? { mimeType: explicitMime } : {}) };
+  }
+  if (typeof record.data === "string") {
+    const uri = parseBase64DataUri(record.data);
+    if (uri) return { bytes: uri.bytes, mimeType: explicitMime ?? uri.mimeType };
+    if (BINARY_BLOCK_TYPES.has(type) || explicitMime !== undefined) {
+      const cleaned = record.data.replace(/\s+/g, "");
+      return { bytes: Buffer.from(cleaned, "base64"), ...(explicitMime ? { mimeType: explicitMime } : {}) };
+    }
+  }
+  if (isRecordObject(record.inlineData) && typeof record.inlineData.data === "string") {
+    const inlineMime = nonEmptyString(record.inlineData.mimeType) ?? explicitMime;
+    const cleaned = record.inlineData.data.replace(/\s+/g, "");
+    return { bytes: Buffer.from(cleaned, "base64"), ...(inlineMime ? { mimeType: inlineMime } : {}) };
+  }
+  const urlCandidate =
+    nonEmptyString(record.url) ??
+    nonEmptyString(record.image_url) ??
+    (isRecordObject(record.image_url) ? nonEmptyString(record.image_url.url) : undefined);
+  if (urlCandidate) {
+    const uri = parseBase64DataUri(urlCandidate);
+    if (uri) return { bytes: uri.bytes, mimeType: explicitMime ?? uri.mimeType };
+  }
+  return undefined;
+}
+
+export function captureContentBlocks(content: unknown): readonly OutboundContentBlockRecord[] {
+  if (typeof content === "string") {
+    return [{ type: "text", byteLength: Buffer.byteLength(content, "utf8") }];
+  }
+  if (!Array.isArray(content)) return [];
+  const blocks: OutboundContentBlockRecord[] = [];
+  for (const part of content) {
+    if (!isRecordObject(part)) {
+      blocks.push({ type: "unknown" });
+      continue;
+    }
+    const type = nonEmptyString(part.type) ?? "unknown";
+    if (type === "text" && typeof part.text === "string") {
+      blocks.push({ type: "text", byteLength: Buffer.byteLength(part.text, "utf8") });
+      continue;
+    }
+    const binary = extractBinaryPayload(type, part);
+    if (binary) {
+      const sha256 = createHash("sha256").update(binary.bytes).digest("hex");
+      blocks.push({
+        type,
+        ...(binary.mimeType ? { mimeType: binary.mimeType } : {}),
+        byteLength: binary.bytes.byteLength,
+        sha256,
+      });
+      continue;
+    }
+    const mimeType = nonEmptyString(part.mimeType);
+    blocks.push({ type, ...(mimeType ? { mimeType } : {}) });
+  }
+  return blocks;
+}
+
+export function summarizeOutboundBlocks(
+  messages: readonly { readonly blocks: readonly OutboundContentBlockRecord[] }[],
+): OutboundBlockSummary {
+  const counts = new Map<string, number>();
+  const mimeSet = new Set<string>();
+  const binarySha256s: string[] = [];
+  let total = 0;
+  for (const message of messages) {
+    for (const block of message.blocks) {
+      total += 1;
+      counts.set(block.type, (counts.get(block.type) ?? 0) + 1);
+      if (block.mimeType) mimeSet.add(block.mimeType);
+      if (block.sha256) binarySha256s.push(block.sha256);
+    }
+  }
+  const byType: Record<string, number> = {};
+  for (const key of [...counts.keys()].sort()) {
+    byType[key] = counts.get(key) ?? 0;
+  }
+  return {
+    total,
+    byType,
+    mimeTypes: [...mimeSet].sort(),
+    binarySha256s,
+  };
+}
+
+export function captureProviderRequestMessages(rawMessages: readonly unknown[]): {
+  readonly messages: ProviderRequestMessageRecord[];
+  readonly blockSummary: OutboundBlockSummary;
+} {
+  const messages: ProviderRequestMessageRecord[] = rawMessages.map((raw) => {
+    const record = isRecordObject(raw) ? raw : undefined;
+    const role = nonEmptyString(record?.role) ?? "unknown";
+    const content = record?.content;
+    return {
+      role,
+      text: textOf(content),
+      blocks: captureContentBlocks(content),
+    };
+  });
+  return { messages, blockSummary: summarizeOutboundBlocks(messages) };
+}
+
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -390,16 +558,20 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     text: string,
     usage: UsageNumbers,
     stopReason: AssistantMessage["stopReason"] = "stop",
-  ): AssistantMessage => ({
-    role: "assistant",
-    api: "openai-completions",
-    provider: "qa-offline",
-    model: "offline",
-    content: [{ type: "text", text }],
-    stopReason,
-    timestamp: Date.now(),
-    usage: { ...usage, cost: zeroCost() },
-  });
+    modelLike?: unknown,
+  ): AssistantMessage => {
+    const modelRecord = isRecordObject(modelLike) ? modelLike : undefined;
+    return {
+      role: "assistant",
+      api: nonEmptyString(modelRecord?.api) ?? "openai-completions",
+      provider: nonEmptyString(modelRecord?.provider) ?? "qa-offline",
+      model: nonEmptyString(modelRecord?.id) ?? "offline",
+      content: [{ type: "text", text }],
+      stopReason,
+      timestamp: Date.now(),
+      usage: { ...usage, cost: zeroCost() },
+    };
+  };
 
   const finishStream = (stream: ReturnType<typeof createAssistantMessageEventStream>, message: AssistantMessage) => {
     const reason = message.stopReason;
@@ -413,8 +585,13 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     stream.end(message);
   };
 
-  const makeStream = (text: string, usage: UsageNumbers, stopReason?: AssistantMessage["stopReason"]) => {
-    const message = makeMessage(text, usage, stopReason);
+  const makeStream = (
+    text: string,
+    usage: UsageNumbers,
+    stopReason?: AssistantMessage["stopReason"],
+    modelLike?: unknown,
+  ) => {
+    const message = makeMessage(text, usage, stopReason, modelLike);
     const stream = createAssistantMessageEventStream();
     stream.push({ type: "start", partial: message });
     finishStream(stream, message);
@@ -426,8 +603,9 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
     usage: UsageNumbers,
     stopReason: AssistantMessage["stopReason"],
     releases: Array<() => void>,
+    modelLike?: unknown,
   ) => {
-    const message = makeMessage(text, usage, stopReason);
+    const message = makeMessage(text, usage, stopReason, modelLike);
     const stream = createAssistantMessageEventStream();
     stream.push({ type: "start", partial: message });
     releases.push(() => finishStream(stream, message));
@@ -482,6 +660,78 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
 
     const authStorage = AuthStorage.inMemory();
     const registry = ModelRegistry.inMemory(authStorage);
+    const offlineStreamSimple = (
+      requestModel: unknown,
+      context: any,
+      streamOptions?: { signal?: AbortSignal },
+    ) => {
+      const rawMessages = Array.isArray(context?.messages) ? context.messages : [];
+      const kind: "chat" | "summary" = isSummaryRequest(rawMessages) ? "summary" : "chat";
+      const captured = captureProviderRequestMessages(rawMessages);
+      const record: ProviderRequestRecord = {
+        call: requests.length,
+        kind,
+        systemPrompt: typeof context?.systemPrompt === "string" ? context.systemPrompt : "",
+        messages: captured.messages,
+        blockSummary: captured.blockSummary,
+      };
+      requests.push(record);
+      if (kind === "summary") {
+        generation.summaryCalls += 1;
+        const signal = streamOptions?.signal;
+        if (signal !== undefined) {
+          generation.summarySignals += 1;
+          if (signal.aborted) {
+            generation.summaryAborts += 1;
+          } else {
+            signal.addEventListener("abort", () => {
+              generation.summaryAborts += 1;
+            }, { once: true });
+          }
+        }
+        const index = summaryIndex++;
+        if (failSummary.has(index)) {
+          throw new Error(`session kit: summary call ${index} forced to fail`);
+        }
+        const response = isNotesRequest(rawMessages)
+          ? (options.notesResponse ?? options.summaryResponse)
+          : options.summaryResponse;
+        if (deferSummary.has(index)) {
+          return makeDeferredStream(
+            response,
+            options.summaryUsage ?? { input: 32, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 48 },
+            "stop",
+            deferredSummaryReleases,
+            requestModel,
+          );
+        }
+        return makeStream(
+          response,
+          options.summaryUsage ?? { input: 32, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 48 },
+          undefined,
+          requestModel,
+        );
+      }
+      const scripted = chatScript[chatIndex++];
+      if (!scripted) {
+        throw new Error(`session kit: no scripted chat response for provider call ${record.call}`);
+      }
+      if (scripted.defer === true) {
+        if (!chatStarted) {
+          chatStarted = true;
+          resolveChatStart?.();
+        }
+        return makeDeferredStream(
+          scripted.text,
+          scripted.usage,
+          scripted.stopReason ?? "stop",
+          deferredChatReleases,
+          requestModel,
+        );
+      }
+      return makeStream(scripted.text, scripted.usage, scripted.stopReason, requestModel);
+    };
+
     const registerOffline = (providerName: string, baseUrl: string, api: string) => {
       registry.registerProvider(providerName, {
         api,
@@ -498,70 +748,7 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
             maxTokens,
           },
         ],
-        streamSimple: (_model: unknown, context: any, streamOptions?: { signal?: AbortSignal }) => {
-          const rawMessages = Array.isArray(context?.messages) ? context.messages : [];
-          const kind: "chat" | "summary" = isSummaryRequest(rawMessages) ? "summary" : "chat";
-          const record: ProviderRequestRecord = {
-            call: requests.length,
-            kind,
-            systemPrompt: typeof context?.systemPrompt === "string" ? context.systemPrompt : "",
-            messages: rawMessages.map((message: any) => ({
-              role: typeof message?.role === "string" ? message.role : "unknown",
-              text: textOf(message?.content),
-            })),
-          };
-          requests.push(record);
-          if (kind === "summary") {
-            generation.summaryCalls += 1;
-            const signal = streamOptions?.signal;
-            if (signal !== undefined) {
-              generation.summarySignals += 1;
-              if (signal.aborted) {
-                generation.summaryAborts += 1;
-              } else {
-                signal.addEventListener("abort", () => {
-                  generation.summaryAborts += 1;
-                }, { once: true });
-              }
-            }
-            const index = summaryIndex++;
-            if (failSummary.has(index)) {
-              throw new Error(`session kit: summary call ${index} forced to fail`);
-            }
-            const response = isNotesRequest(rawMessages)
-              ? (options.notesResponse ?? options.summaryResponse)
-              : options.summaryResponse;
-            if (deferSummary.has(index)) {
-              return makeDeferredStream(
-                response,
-                options.summaryUsage ?? { input: 32, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 48 },
-                "stop",
-                deferredSummaryReleases,
-              );
-            }
-            return makeStream(
-              response,
-              options.summaryUsage ?? { input: 32, output: 16, cacheRead: 0, cacheWrite: 0, totalTokens: 48 },
-            );
-          }
-          const scripted = chatScript[chatIndex++];
-          if (!scripted) {
-            throw new Error(`session kit: no scripted chat response for provider call ${record.call}`);
-          }
-          if (scripted.defer === true) {
-            if (!chatStarted) {
-              chatStarted = true;
-              resolveChatStart?.();
-            }
-            return makeDeferredStream(
-              scripted.text,
-              scripted.usage,
-              scripted.stopReason ?? "stop",
-              deferredChatReleases,
-            );
-          }
-          return makeStream(scripted.text, scripted.usage, scripted.stopReason);
-        },
+        streamSimple: offlineStreamSimple,
       });
     };
 
@@ -571,12 +758,49 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       // A local session model must never be the summarizer; qa-summary is separate.
       registerOffline("qa-local", options.localBaseUrl, "openai-completions");
     }
+    if (options.extraModels && options.extraModels.length > 0) {
+      const byProvider = new Map<string, SessionKitModelSpec[]>();
+      for (const spec of options.extraModels) {
+        const list = byProvider.get(spec.provider) ?? [];
+        list.push(spec);
+        byProvider.set(spec.provider, list);
+      }
+      for (const [providerName, specs] of byProvider) {
+        const first = specs[0];
+        if (!first) continue;
+        registry.registerProvider(providerName, {
+          api: first.api,
+          apiKey: "offline-not-a-credential",
+          baseUrl: first.baseUrl ?? "http://offline.invalid",
+          models: specs.map((spec) => ({
+            id: spec.id,
+            name: spec.name ?? `${spec.provider}/${spec.id}`,
+            api: spec.api,
+            reasoning: false,
+            input: [...(spec.input ?? ["text"])],
+            cost: zeroCost(),
+            contextWindow: spec.contextWindow ?? contextWindow,
+            maxTokens: spec.maxTokens ?? maxTokens,
+          })),
+          streamSimple: offlineStreamSimple,
+        });
+      }
+    }
 
     const model = registry.find("qa-offline", "offline");
     if (!model) throw new Error("session kit: offline model was not registered");
-    const resolvedModel =
-      options.provider === "qa-local" ? registry.find("qa-local", "offline") : model;
-    if (!resolvedModel) throw new Error("session kit: local model was not registered");
+    const resolvedModel = options.initialModel
+      ? registry.find(options.initialModel.provider, options.initialModel.id)
+      : options.provider === "qa-local"
+        ? registry.find("qa-local", "offline")
+        : model;
+    if (!resolvedModel) {
+      throw new Error(
+        options.initialModel
+          ? `session kit: initial model ${options.initialModel.provider}/${options.initialModel.id} was not registered`
+          : "session kit: local model was not registered",
+      );
+    }
 
     const sessionManager = options.sessionFile
       ? await SessionManager.openAsync(options.sessionFile)
@@ -647,8 +871,8 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
       get ctx() {
         return control.ctx;
       },
-      async prompt(text: string) {
-        await session.prompt(text);
+      async prompt(text: string, promptOptions?: Parameters<AgentSession["prompt"]>[1]) {
+        await session.prompt(text, promptOptions);
       },
       scriptChat(entries: ScriptedChat[]) {
         chatScript.push(...entries);
@@ -708,6 +932,11 @@ export async function startSession(options: SessionKitOptions): Promise<SessionK
         const runner = session.extensionRunner;
         if (!runner || typeof runner.emit !== "function") return undefined;
         return await runner.emit({ type, ...(payload ?? {}) } as Parameters<typeof runner.emit>[0]);
+      },
+      async setModel(provider: string, id: string) {
+        const next = registry.find(provider, id);
+        if (!next) throw new Error(`session kit: unknown model ${provider}/${id}`);
+        await session.setModel(next);
       },
       async reload() {
         return await session.reload();

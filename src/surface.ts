@@ -129,6 +129,7 @@ export interface SurfaceOptions {
   readonly gate: GateResult;
   readonly mode: CompactionMode;
   readonly v2Summary?: string | undefined;
+  readonly snapcompactSummary?: string | (() => string | undefined) | undefined;
   readonly offloadCount?: number | undefined;
   /** `pi.registerCommand`; omitted in tests or contexts without commands. */
   readonly registerCommand?: RegisterCommand | undefined;
@@ -343,11 +344,16 @@ export function createSurface(options: SurfaceOptions): VisibleSurface {
           : `last apply: ${lastApply.route} ` +
             `${thousands(lastApply.tokensBefore)}k -> ` +
             `${thousands(lastApply.estimatedTokensAfter)}k at ${lastApply.at}`;
+      const snapcompactLine =
+        typeof options.snapcompactSummary === "function"
+          ? options.snapcompactSummary()
+          : options.snapcompactSummary;
       const lines = [
         "early-compaction",
         stateLine,
         `mode: ${mode}`,
         ...(options.v2Summary ? [`v2: ${options.v2Summary}`] : []),
+        ...(snapcompactLine ? [`snapcompact: ${snapcompactLine}`] : []),
         ...(options.offloadCount !== undefined ? [`offload blobs: ${options.offloadCount}`] : []),
         `applies this session: cold=${applies.cold} boundary=${applies.boundary} ` +
           `threshold=${applies.threshold} total=${total}`,

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import { GOAL_CACHE_WARMUP_ENTRY_TYPE, type CacheRequestLike } from "../src/cach
 import {
   createEarlyCompactionExtension,
   type EarlyCompactionHandle,
+  type EarlyCompactionOptions,
   type ExtensionConfig,
 } from "../src/extension";
 import type { GenerateInput, GenerateOutcome } from "../src/generate";
@@ -25,6 +27,13 @@ import type { ActivateResult, InstallOverrideResult } from "../src/override";
 import { DEFAULTS, type CacheState, type PolicyConfig } from "../src/policy";
 import { prepareSource, type PrepareSourceInput, type PreparedSource } from "../src/prepare";
 import { STATUS_KEY } from "../src/surface";
+import { summaryTokens } from "../src/constants";
+import { DEFAULT_V2_CONFIG } from "../src/feature-config";
+import { DEFAULT_SNAPCOMPACT_CONFIG, type SnapCompactMode } from "../src/snapcompact/config";
+import { verifySnapCompactDescriptor } from "../src/snapcompact/plan";
+import { VISION_PROFILES } from "../src/snapcompact/profiles";
+import { renderSnapCompactPages } from "../src/snapcompact/renderer";
+import { SnapshotStore } from "../src/snapcompact/store";
 
 const TIMESTAMP = new Date(0).toISOString();
 const SYSTEM_PROMPT = "system prompt";
@@ -221,7 +230,9 @@ class FakeContext {
     speculativeEnabled: true,
     idleCompactionEnabled: true,
   };
-  readonly model = MODEL;
+  model = MODEL;
+  blockImages = false;
+  getImageSettings() { return { blockImages: this.blockImages }; }
   readonly modelRegistry = {
     find: () => undefined,
     getApiKeyAndHeaders: async () => ({ ok: false }),
@@ -239,7 +250,7 @@ class FakeContext {
   };
   branchError = false;
   readBranch?: () => Promise<SessionEntry[]>;
-  readonly agentDir = "C:/tmp/early-compaction-job-test";
+  constructor(readonly agentDir = "C:/tmp/early-compaction-job-test") {}
   readonly hasUI = true;
   readonly mode = "tui";
   readonly ui = new FakeUI();
@@ -247,7 +258,7 @@ class FakeContext {
   activityUnsubscribed = false;
 
   readonly applyCalls: Array<{
-    result: unknown;
+    result: Parameters<JobContext["applyCompaction"]>[0];
     options: Record<string, unknown>;
   }> = [];
   applyOutcome: "ok" | "stale" | "rejected" = "ok";
@@ -303,7 +314,7 @@ class FakeContext {
     for (const listener of [...this.activityListeners]) listener(kind);
   }
 
-  applyCompaction(result: unknown, options: unknown): Promise<ApplyOutcome> {
+  applyCompaction(result: Parameters<JobContext["applyCompaction"]>[0], options: unknown): Promise<ApplyOutcome> {
     this.applyCalls.push({ result, options: options as Record<string, unknown> });
     if (this.applyDeferred) {
       return new Promise<ApplyOutcome>((resolve) => {
@@ -346,6 +357,7 @@ class FakeBus {
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
 class FakePi {
+  contextOptions?: unknown;
   readonly sessionKind = "interactive" as const;
   readonly handlers = new Map<string, Handler[]>();
   readonly onCalls: string[] = [];
@@ -354,7 +366,8 @@ class FakePi {
 
   constructor(private readonly lifecycle: string[]) {}
 
-  on(event: string, handler: Handler): () => void {
+  on(event: string, handler: Handler, options?: unknown): () => void {
+    if (event === "context") this.contextOptions = options;
     this.onCalls.push(event);
     this.lifecycle.push(`on:${event}`);
     const list = this.handlers.get(event) ?? [];
@@ -511,6 +524,8 @@ function makeConfig(
 // ---------------------------------------------------------------------------
 
 interface HarnessOptions {
+  agentDir?: string;
+  snapcompact?: EarlyCompactionOptions["snapcompact"];
   rotationRoot?: string;
   gate?: GateResult;
   activation?: ActivateResult;
@@ -541,7 +556,7 @@ interface Harness {
 async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
   const lifecycle: string[] = [];
   const pi = new FakePi(lifecycle);
-  const ctx = new FakeContext();
+  const ctx = new FakeContext(options.agentDir);
   const metrics = new FakeMetrics();
   const timers = new FakeTimers();
   const cache = new FakeCache();
@@ -562,6 +577,7 @@ async function makeHarness(options: HarnessOptions = {}): Promise<Harness> {
   const activation = options.activation ?? { state: "active" as const };
 
   const handle = createEarlyCompactionExtension(pi as unknown as ExtensionAPI, {
+    snapcompact: options.snapcompact,
     rotationRoot: options.rotationRoot,
     installOverride: () => {
       lifecycle.push("install");
@@ -666,6 +682,278 @@ function acceptsRealExtensionContext(ctx: ExtensionContext): void {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("SnapCompact lifecycle", () => {
+  const key = "opencode-go/deepseek-v4.1-flash@openai-completions#snap-v1";
+  const registryOverride = { [key]: { ...VISION_PROFILES[key], status: "qualified", tokensPerPage: 32 } } as const;
+  const canonical = "## Background\n" + "archived work and checks. ".repeat(145);
+  const roots: string[] = [];
+  const handles: EarlyCompactionHandle[] = [];
+  function freeze(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+
+  afterEach(() => {
+    for (const handle of handles.splice(0)) handle.dispose();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  async function fixture(mode: SnapCompactMode | undefined, options: HarnessOptions = {}) {
+    const agentDir = mkdtempSync(join(tmpdir(), "ec-lifecycle-"));
+    roots.push(agentDir);
+    const rendered = Promise.withResolvers<Awaited<ReturnType<typeof renderSnapCompactPages>>>();
+    let renderCalls = 0;
+    const h = await makeHarness({
+      config: {
+        ...makeConfig("notes", { benefitMinTokens: 512, benefitRatio: 0.01 }), v2: { ...DEFAULT_V2_CONFIG, trajectory: "patch",
+          ...(mode ? { snapcompact: { ...DEFAULT_SNAPCOMPACT_CONFIG, mode } } : {}) },
+      },
+      prepare: () => ({ ...preparedSource(), spanTokens: 2000, keptTokens: 48000, compactionSpanIndex: 3 }),
+      generate: async input => {
+        const result = okOutcome();
+        if (result.status !== "ok" || !result.result.details) throw new Error("missing fixture");
+        const savedTokens = 2000 - summaryTokens(canonical);
+        result.result.summary = canonical;
+        result.result.estimatedTokensAfter = 50000 - savedTokens;
+        result.result.details.structuralYield = { savedTokens, savingsRatio: savedTokens / 50000 };
+        result.result.details.earlyCompaction.jobId = input.jobId;
+        return result;
+      },
+      ...options, agentDir,
+      snapcompact: {
+        registryOverride, ...options.snapcompact,
+        render: (request, opts) => {
+          renderCalls++;
+          const pending = (options.snapcompact?.render ?? renderSnapCompactPages)(request, opts);
+          rendered.resolve(pending);
+          return pending;
+        },
+      },
+    });
+    handles.push(h.handle);
+    h.ctx.model = { ...MODEL, provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", input: ["text", "image"] };
+    h.cache.stateValue = "cold";
+    return { ...h, rendered: rendered.promise, renders: () => renderCalls, root: join(agentDir, "early-compaction", "snapshots") };
+  }
+
+  test.each(["snapcompact", "hybrid"] as const)("%s seals real pages, projects immutable context, and accounts only text", async mode => {
+    const h = await fixture(mode);
+    expect(h.pi.handlers.get("context")).toHaveLength(1);
+    expect(h.pi.contextOptions).toEqual({ mutatesMessages: false });
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+    await h.pi.emit("turn_end", {}, h.ctx);
+    expect(h.handle.getSession()?.phase).toBe("GENERATING");
+    expect(await h.rendered).toMatchObject({ ok: true });
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("READY");
+    expect(h.generateCalls).toHaveLength(mode === "snapcompact" ? 0 : 1);
+    h.ctx.applyDeferred = true;
+    await settle(h);
+    expect(h.handle.getSession()?.phase).toBe("APPLYING");
+    expect(h.ctx.applyCalls).toHaveLength(1);
+    const { result } = h.ctx.applyCalls[0];
+    const { summary, details, tokensBefore, firstKeptEntryId } = result;
+    const store = new SnapshotStore({ agentDir: h.ctx.agentDir, sessionId: "session-1" });
+    const verified = verifySnapCompactDescriptor(details?.snapcompact, {
+      canonicalSummary: summary, sessionHash: store.sessionHash, firstKeptEntryId, spanIndex: 3,
+    });
+    if (!verified.ok) throw new Error(verified.reason);
+    expect(store.readPageSet(verified.descriptor).ok).toBe(true);
+    expect(JSON.stringify(verified.descriptor)).not.toMatch(/iVBOR|archived work|uuuu|[\\/]/);
+    const savedTokens = 2000 - summaryTokens(summary);
+    expect(details?.structuralYield).toEqual({ savedTokens, savingsRatio: savedTokens / tokensBefore });
+    expect(result.estimatedTokensAfter).toBe(tokensBefore - savedTokens);
+    await h.pi.emit("session_compact", { accepted: true, compactionEntry: { ...result, id: "c1" } }, h.ctx);
+    h.ctx.resolveApply();
+    await flush();
+    expect(h.handle.getSession()?.phase).toBe("EMPTY");
+    expect(h.handle.getSession()?.lastYield).toEqual({ savedTokens, tokensBefore });
+
+    const entry = { role: "compactionSummary", summary, details, tokensBefore, firstKeptEntryId, timestamp: 1 };
+    const event = { type: "context", messages: [entry] };
+    freeze(event);
+    const project = () => h.pi.callHandler("context", event, h.ctx);
+    const projection = project();
+    expect(projection).toMatchObject({ messages: [{ role: "custom", customType: "early-compaction.snapcompact", display: false }] });
+    expect(JSON.stringify(projection)).toContain("iVBOR");
+    expect(project()).toEqual(projection);
+    expect(event.messages[0]).toBe(entry);
+    h.ctx.settings.enabled = false;
+    expect(project()).toBeUndefined();
+    h.ctx.settings.enabled = true;
+    expect(project()).toEqual(projection);
+    for (const name of ["model_select", "session_tree", "session_compact"]) {
+      h.ctx.blockImages = true;
+      expect(project()).toBeUndefined();
+      h.ctx.blockImages = false;
+      expect(project()).toBeUndefined(); // denied turn pinned to text
+      await h.pi.emit(name, {}, h.ctx);
+      expect(project()).toEqual(projection);
+    }
+    await h.pi.emit("session_shutdown", {}, h.ctx);
+    expect(project()).toBeUndefined();
+  });
+
+  test("post-render trajectory rewrite drops the descriptor before apply", async () => {
+    const h = await fixture("snapcompact");
+    await h.pi.emit("turn_end", {}, h.ctx);
+    expect(await h.rendered).toMatchObject({ ok: true });
+    await flush();
+    expect(h.generateCalls).toHaveLength(0);
+    h.ctx.branch.push(message("u3", "a2", "user", "Keep the protocol backwards compatible."));
+    await settle(h);
+    const { result } = h.ctx.applyCalls[0];
+    expect(result.summary).toContain("Keep the protocol backwards compatible.");
+    expect(result.details?.earlyCompaction.trajectoryPatched).toBe(true);
+    expect(result.details).not.toHaveProperty("snapcompact");
+    const savedTokens = 2000 - summaryTokens(result.summary);
+    expect(result.details?.structuralYield).toEqual({ savedTokens, savingsRatio: savedTokens / result.tokensBefore });
+    expect(result.estimatedTokensAfter).toBe(result.tokensBefore - savedTokens);
+  });
+
+  async function expectText(h: Harness) {
+    await flush();
+    expect(h.handle.getSession()).toMatchObject({ phase: "READY", consecutiveFailures: 0, cooldownUntil: null });
+    expect(h.generateCalls).toHaveLength(1);
+    await settle(h);
+    expect(h.ctx.applyCalls).toHaveLength(1);
+    expect(h.ctx.applyCalls[0].result.summary).toBe(canonical);
+    expect(h.ctx.applyCalls[0].result.details).not.toHaveProperty("snapcompact");
+  }
+
+  for (const mode of ["hybrid", "snapcompact"] as const) {
+    test.each(["timeout", "process-error", "storage-error"] as const)(`${mode} %s keeps text without cooldown`, async failure => {
+      let writes = 0;
+      class FullStore extends SnapshotStore {
+        override writePage() {
+          writes++;
+          return { ok: false, reason: "storage-error" } as const;
+        }
+      }
+      const h = await fixture(mode, { snapcompact: {
+        createStore: options => new FullStore(options),
+        render: (req, opts) => failure === "process-error"
+          ? Promise.reject(new Error("renderer unavailable"))
+          : renderSnapCompactPages(req, { ...opts, timeoutMs: failure === "timeout" ? 1 : 8000 }),
+      } });
+      await h.pi.emit("turn_end", {}, h.ctx);
+      if (failure === "process-error") await expect(h.rendered).rejects.toThrow("renderer unavailable");
+      else if (failure === "timeout") expect(await h.rendered).toMatchObject({ ok: false, code: "timeout" });
+      else expect(await h.rendered).toMatchObject({ ok: true });
+      await expectText(h);
+      expect(writes).toBe(failure === "storage-error" ? 1 : 0);
+    });
+
+    test.each(["block", "text-only", "uncalibrated", "gate", "redaction"] as const)(`${mode} %s refuses before spawn`, async denied => {
+      const invalid = "-----BEGIN PRIVATE KEY-----";
+      const h = await fixture(mode, {
+        snapcompact: {
+          registryOverride: denied === "uncalibrated" ? undefined : denied === "gate"
+            ? { [key]: { ...registryOverride[key], tokensPerPage: 10000 } } : registryOverride,
+        },
+        ...(denied === "redaction" && mode === "snapcompact" ? {
+          prepare: () => ({ ...preparedSource(), spanTokens: 2000, spanMessages: [{ role: "user" as const, content: invalid, timestamp: 1 }] }),
+        } : {}),
+        ...(denied === "redaction" && mode === "hybrid" ? {
+          generate: async () => {
+            const outcome = okOutcome();
+            if (outcome.status === "ok") outcome.result.summary = invalid;
+            return outcome;
+          },
+        } : {}),
+      });
+      h.ctx.blockImages = denied === "block";
+      if (denied === "text-only") h.ctx.model.input = ["text"];
+      await startReady(h);
+      if (mode === "hybrid" && denied === "redaction") {
+        await settle(h);
+        expect(h.ctx.applyCalls[0].result.summary).toBe(invalid);
+        expect(h.ctx.applyCalls[0].result.details).not.toHaveProperty("snapcompact");
+      } else await expectText(h);
+      expect(h.renders()).toBe(0);
+      expect(existsSync(h.root)).toBe(false);
+    });
+  }
+
+  test.each(["model_select", "session_tree", "session_compact", "session_shutdown", "dispose"] as const)(
+    "%s reaps the running child and forbids late store, fallback or breaker updates", async name => {
+      const started = Promise.withResolvers<number>();
+      const h = await fixture("snapcompact", { snapcompact: {
+        render: (request, opts) => renderSnapCompactPages(request, { ...opts, spawnImpl: (exe, args, options) => {
+          const child = spawn(exe, args, options);
+          if (child.pid) started.resolve(child.pid);
+          return child;
+        } }),
+      } });
+      await h.pi.emit("turn_end", {}, h.ctx);
+      const pid = await started.promise;
+      expect(h.handle.getSession()?.phase).toBe("GENERATING");
+      if (name === "dispose") h.handle.dispose();
+      else await h.pi.emit(name, {}, h.ctx);
+      expect(await h.rendered).toMatchObject({ ok: false, code: "aborted" });
+      await flush();
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(existsSync(h.root)).toBe(false);
+      expect(h.generateCalls).toHaveLength(0);
+      expect(h.ctx.applyCalls).toHaveLength(0);
+      if (name === "dispose" || name === "session_shutdown") expect(h.handle.getSession()).toBeUndefined();
+      else expect(h.handle.getSession()).toMatchObject({ phase: "EMPTY", consecutiveFailures: 0, cooldownUntil: null });
+    },
+  );
+
+  test("a superseded successful raster cannot publish pages or start text fallback", async () => {
+    const completed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const h = await fixture("snapcompact", { snapcompact: {
+      render: async (request, opts) => {
+        const output = await renderSnapCompactPages(request, opts);
+        completed.resolve();
+        await release.promise;
+        return output;
+      },
+    } });
+    await h.pi.emit("turn_end", {}, h.ctx);
+    await completed.promise;
+    await h.pi.emit("model_select", {}, h.ctx);
+    await h.pi.emit("session_tree", {}, h.ctx);
+    release.resolve();
+    expect(await h.rendered).toMatchObject({ ok: true });
+    await flush();
+    expect(h.handle.getSession()).toMatchObject({ phase: "EMPTY", consecutiveFailures: 0, cooldownUntil: null });
+    expect(h.generateCalls).toHaveLength(0);
+    expect(existsSync(h.root)).toBe(false);
+  });
+
+  test("hybrid ignores a text result delivered after a model change", async () => {
+    const pending = deferredGenerate();
+    const h = await fixture("hybrid", { generate: pending.fn });
+    await h.pi.emit("turn_end", {}, h.ctx);
+    expect(h.generateCalls).toHaveLength(1);
+    await h.pi.emit("model_select", {}, h.ctx);
+    pending.resolve(okOutcome());
+    await flush();
+    expect(h.renders()).toBe(0);
+    expect(h.handle.getSession()).toMatchObject({ phase: "EMPTY", consecutiveFailures: 0, cooldownUntil: null });
+  });
+
+  test.each(["text", undefined, "dormant"] as const)("%s never opens a store, spawns or projects", async mode => {
+    let stores = 0;
+    const h = await fixture(mode === "dormant" ? "hybrid" : mode, {
+      ...(mode === "dormant" ? { gate: { state: "dormant", reason: "capability" } as const } : {}),
+      snapcompact: { createStore: options => { stores++; return new SnapshotStore(options); } },
+    });
+    if (mode !== "dormant") {
+      await startReady(h);
+      await expectText(h);
+    }
+    expect(h.pi.callHandler("context", { messages: [] }, h.ctx)).toBeUndefined();
+    expect(h.renders()).toBe(0);
+    expect(stores).toBe(0);
+    expect(existsSync(h.root)).toBe(false);
+  });
+});
 
 describe("async session branches", () => {
   test("overlapping turn ends start and validate exactly one generation", async () => {

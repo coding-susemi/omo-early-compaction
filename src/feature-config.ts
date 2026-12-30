@@ -1,5 +1,9 @@
+import { parseSnapCompactConfig } from "./snapcompact/config";
+import type { SnapCompactConfig } from "./snapcompact/config";
+
 export interface V2FeatureConfig {
   fastModel?: { provider: string; modelId: string };
+  snapcompact?: SnapCompactConfig;
   enforcePositiveReduction: boolean;
   observation: {
     mode: "off" | "summary" | "hybrid"; minChars: number; recentTurns: number;
@@ -63,7 +67,7 @@ const CONVERGENCE_KEYS = ["enabled", "maxLlmCalls", "allowLevel3Fallback"] as co
 const ARCHIVE_KEYS = ["enabled", "maxBlobBytes", "maxSessionBytes", "maxBlobs", "retentionDays"] as const;
 const CACHE_SCHEDULING_KEYS = ["deferBoundaryWhileWarm", "warmBoundaryMaxDeferMs", "inBandSummary"] as const;
 const FAST_MODEL_KEYS = ["provider", "modelId"] as const;
-const V2_KEYS = ["fastModel", "enforcePositiveReduction", "observation", "convergence", "manifestVersion", "trajectory", "archive", "cacheScheduling"] as const;
+const V2_KEYS = ["fastModel", "snapcompact", "enforcePositiveReduction", "observation", "convergence", "manifestVersion", "trajectory", "archive", "cacheScheduling"] as const;
 
 type Guard<T> = (value: unknown) => value is T;
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -185,6 +189,14 @@ function parseCacheScheduling(raw: unknown, issues: string[]): CacheSchedulingCo
   return { deferBoundaryWhileWarm, warmBoundaryMaxDeferMs, inBandSummary };
 }
 
+function parseSnapCompact(raw: unknown, issues: string[]): SnapCompactConfig | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = parseSnapCompactConfig(raw);
+  if (parsed.ok) return parsed.config;
+  issues.push(...parsed.issues);
+  return undefined;
+}
+
 function cloneDefaults(): V2FeatureConfig {
   return {
     fastModel: undefined, enforcePositiveReduction: false,
@@ -214,6 +226,8 @@ export function parseV2FeatureConfig(raw: unknown): V2ConfigParseResult {
     archive: parseArchive(v2.archive, v2Issues),
     cacheScheduling: parseCacheScheduling(v2.cacheScheduling, v2Issues),
   };
+  const snapcompact = Object.hasOwn(v2, "snapcompact") ? parseSnapCompact(v2.snapcompact, v2Issues) : undefined;
+  if (snapcompact !== undefined) config.snapcompact = snapcompact;
   return v2Issues.length > 0
     ? { config, v2Issues, configIssue: v2Issues.join("; ") }
     : { config, v2Issues };

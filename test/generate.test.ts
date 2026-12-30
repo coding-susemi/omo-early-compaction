@@ -1457,6 +1457,25 @@ describe("A+M notes+manifest integration", () => {
     expect(capturedOpts[0]?.thinkingEnabled).toBeUndefined();
     expect(capturedOpts[0]?.cacheRetention).toBe("short");
 
+    // Neither a durable snapshot nor its request-only image replacement can
+    // share the canonical text prefix with the in-band summarizer.
+    const prefixes: PreparedSource["prefixMessagesToCut"][] = [
+      [{ role: "compactionSummary", summary: "prior", tokensBefore: 100, timestamp: 1, details: { snapcompact: {} } }],
+      [{ role: "custom", customType: "early-compaction.snapcompact", display: false, content: "anchor", timestamp: 1 }],
+    ];
+    for (const prefixMessagesToCut of prefixes) {
+      const projected = await generateCompaction({
+        ctx: makeInBandCtx(async () => assistant("<summary>\nCompact notes.\n</summary>")),
+        kind: "notes",
+        source: source({ prefixMessagesToCut }),
+        jobId: "ib-snapshot",
+        cacheState: "warm",
+        v2: { ...DEFAULT_V2_CONFIG, cacheScheduling: { ...DEFAULT_V2_CONFIG.cacheScheduling, inBandSummary: true } },
+      });
+      expect(projected.status).toBe("ok");
+      expect(prefixCalls).toBe(1);
+    }
+
     // cliff-leaf skips getPromptCachePrefixRequest entirely
     prefixCalls = 0;
     capturedOpts = [];

@@ -27,6 +27,7 @@ import {
   statSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { VISION_PROFILES } from "./snapcompact/profiles";
 
 export const METRICS_SCHEMA_VERSION = 1;
 export const METRICS_DIRECTORY = "early-compaction";
@@ -119,6 +120,54 @@ export type ApplySite = (typeof APPLY_SITES)[number];
 export type ApplyResult = (typeof APPLY_RESULTS)[number];
 export type DiscardReason = (typeof DISCARD_REASONS)[number];
 
+export const SNAPCOMPACT_MODES = ["snapcompact", "hybrid"] as const;
+export const SNAPCOMPACT_PROFILES: readonly string[] = Object.freeze(
+  Object.keys(VISION_PROFILES),
+);
+export const SNAPCOMPACT_FALLBACK_PROFILES: readonly string[] = Object.freeze([
+  ...SNAPCOMPACT_PROFILES,
+  "unknown",
+]);
+export const SNAPCOMPACT_FALLBACK_REASONS = [
+  "ambiguous",
+  "chunk-log",
+  "profile",
+  "descriptor",
+  "anchor",
+  "savings",
+  "media",
+  "store",
+  "invalid-input",
+  "images-blocked",
+  "model-no-image-input",
+  "profile-uncalibrated",
+  "profile-disabled",
+  "stateful-direct-disallowed",
+  "profile-not-enabled",
+  "insufficient-savings",
+  "plan",
+  "redaction",
+  "no-reduction",
+  "bidi-control",
+  "row-cap-overflow",
+  "python-not-found",
+  "python-untrusted-path",
+  "pillow-unavailable",
+  "font-unavailable",
+  "missing-glyph",
+  "payload-too-large",
+  "overflow-max-pages",
+  "timeout",
+  "aborted",
+  "protocol-error",
+  "process-error",
+  "trajectory-patch",
+  "error",
+] as const;
+
+export type SnapCompactMetricMode = (typeof SNAPCOMPACT_MODES)[number];
+export type SnapCompactFallbackReason = (typeof SNAPCOMPACT_FALLBACK_REASONS)[number];
+
 type StringRule = {
   readonly kind: "string";
   readonly values?: readonly string[];
@@ -128,6 +177,9 @@ type StringRule = {
 type NumberRule = {
   readonly kind: "number";
   readonly optional?: true;
+  readonly integer?: true;
+  readonly min?: number;
+  readonly max?: number;
 };
 type BooleanRule = {
   readonly kind: "boolean";
@@ -202,6 +254,30 @@ const EVENT_FIELDS = {
     cacheRead: { kind: "number" },
     cacheWrite: { kind: "number" },
     systemHash: { kind: "string", hash: true },
+  },
+  snapcompact_render: {
+    mode: { kind: "string", values: SNAPCOMPACT_MODES },
+    profile: { kind: "string", values: SNAPCOMPACT_PROFILES },
+    pages: { kind: "number", integer: true, min: 1, max: 4 },
+    rawBytes: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+    renderMs: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+    displacedTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER, optional: true },
+    estimatedImageTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER, optional: true },
+    savedTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER, optional: true },
+  },
+  snapcompact_project: {
+    mode: { kind: "string", values: SNAPCOMPACT_MODES },
+    profile: { kind: "string", values: SNAPCOMPACT_PROFILES },
+    pages: { kind: "number", integer: true, min: 1, max: 4 },
+    rawBytes: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+    displacedTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+    estimatedImageTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+    savedTokens: { kind: "number", integer: true, min: 0, max: Number.MAX_SAFE_INTEGER },
+  },
+  snapcompact_fallback: {
+    mode: { kind: "string", values: SNAPCOMPACT_MODES },
+    profile: { kind: "string", values: SNAPCOMPACT_FALLBACK_PROFILES },
+    reason: { kind: "string", values: SNAPCOMPACT_FALLBACK_REASONS },
   },
 } as const satisfies Record<string, Record<string, FieldRule>>;
 
@@ -428,6 +504,15 @@ function validateFields(
       checkNumber(subject, value);
       if (subject === "job_end.escalationLevel" && (!Number.isInteger(value) || value < 1 || value > 3)) {
         throw new MetricsError("invalid-number", `${subject} must be an integer in 1..3`);
+      }
+      if (rule.integer === true && !Number.isSafeInteger(value)) {
+        throw new MetricsError("invalid-number", `${subject} must be a safe integer`);
+      }
+      if (rule.min !== undefined && value < rule.min) {
+        throw new MetricsError("invalid-number", `${subject} must be >= ${rule.min}`);
+      }
+      if (rule.max !== undefined && value > rule.max) {
+        throw new MetricsError("invalid-number", `${subject} must be <= ${rule.max}`);
       }
       validated[key] = value;
       continue;

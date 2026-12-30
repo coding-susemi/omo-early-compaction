@@ -13,10 +13,11 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { VERSION } from "@code-yeongyu/senpi";
+import { getLatestCompactionEntry, VERSION } from "@code-yeongyu/senpi";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  SessionEntry,
   SessionManager,
 } from "@code-yeongyu/senpi";
 import { Type } from "@earendil-works/pi-ai";
@@ -28,6 +29,9 @@ import { CACHE_WARM_PING_EVENT, createCacheStateTracker } from "./cache-state";
 import { parseV2FeatureConfig, type V2FeatureConfig } from "./feature-config";
 import { createRealSessionGate, type GateResult } from "./gate";
 import { createRotation } from "./rotation";
+import { formatSnapCompactStatus, snapshotTransport, type SnapshotGeneration } from "./snapcompact/generation";
+import { createSnapCompactProjector, type SnapCompactProjector, type SnapCompactProjectorOptions } from "./snapcompact/project";
+import { SnapshotStore, type SnapshotStoreOptions } from "./snapcompact/store";
 import {
   JobController,
   type JobCache,
@@ -41,6 +45,7 @@ import {
 import {
   createMetricsWriter,
   hashSessionId,
+  type MetricsFieldsFor,
   type OverrideState,
 } from "./metrics";
 import {
@@ -77,6 +82,10 @@ export interface ExtensionConfig {
 
 /** Test seams; production uses every default. */
 export interface EarlyCompactionOptions {
+  snapcompact?: Pick<SnapshotGeneration, "registryOverride" | "render"> & {
+    readonly createStore?: (options: SnapshotStoreOptions) => SnapshotStore;
+    readonly metrics?: SnapCompactProjectorOptions["metrics"];
+  };
   rotationRoot?: string;
   installOverride?: () => InstallOverrideResult;
   gate?: (ctx: JobContext, config: ExtensionConfig) => GateResult;
@@ -99,8 +108,11 @@ export interface EarlyCompactionHandle {
 }
 
 interface CurrentSession {
+  projector?: SnapCompactProjector;
+  contextEpoch: number;
   controller: JobController;
   sessionManager: SessionManager;
+  latestCtx: JobContext;
   config: ExtensionConfig;
   cache: Pick<JobCache, "state">;
   gateActive: boolean;
@@ -296,6 +308,7 @@ export function createEarlyCompactionExtension(
     const prior = current;
     current = undefined;
     if (!prior) return;
+    prior.projector?.invalidate();
     try {
       prior.controller.sessionShutdown();
     } catch {
@@ -346,6 +359,27 @@ export function createEarlyCompactionExtension(
       ...(config.v2
         ? {
             v2Summary: summarizeV2Flags(config),
+            ...(config.v2.snapcompact
+              ? {
+                  snapcompactSummary: () => {
+                    const snapConfig = config.v2?.snapcompact;
+                    if (!snapConfig) return undefined;
+                    const liveCtx = current?.latestCtx ?? ctx;
+                    let blockImages = false;
+                    try {
+                      blockImages = liveCtx.getImageSettings?.().blockImages === true;
+                    } catch (error) { // no-excuse-ok: catch - host image settings are optional for read-only status.
+                      void error;
+                    }
+                    return formatSnapCompactStatus({
+                      config: snapConfig,
+                      model: liveCtx.model,
+                      blockImages,
+                      registryOverride: options.snapcompact?.registryOverride,
+                    });
+                  },
+                }
+              : {}),
             offloadCount: countSessionOffloadBlobs(ctx.agentDir, ctx.sessionManager.getSessionId()),
           }
         : {}),
@@ -436,7 +470,60 @@ export function createEarlyCompactionExtension(
         now,
       );
 
+      let snapshotGeneration: SnapshotGeneration | undefined;
+      let projector: SnapCompactProjector | undefined;
+      const snap = config.v2?.snapcompact;
+      if (effectiveGate.state === "active" && snap && snap.mode !== "text") {
+        try {
+          const storeOptions = { agentDir: ctx.agentDir, sessionId: sessionManager.getSessionId() };
+          const store = options.snapcompact?.createStore?.(storeOptions) ?? new SnapshotStore(storeOptions);
+          const registryOverride = options.snapcompact?.registryOverride;
+          const emitSnapMetric = <E extends "snapcompact_render" | "snapcompact_project" | "snapcompact_fallback">(
+            event: E,
+            fields: MetricsFieldsFor<E>,
+          ) => {
+            if (!metrics) return;
+            try {
+              metrics.write(event, fields);
+            } catch (error) { // no-excuse-ok: catch - metrics are best-effort diagnostics.
+              void error;
+            }
+          };
+          const customMetrics = options.snapcompact?.metrics;
+          projector = createSnapCompactProjector({
+            store, config: snap, registryOverride, resolveTransport: snapshotTransport, now,
+            metrics: {
+              onProject: (ev) => {
+                emitSnapMetric("snapcompact_project", {
+                  mode: ev.mode, profile: ev.profile, pages: ev.pages, rawBytes: ev.rawBytes,
+                  displacedTokens: ev.displacedTokens, estimatedImageTokens: ev.estimatedImageTokens,
+                  savedTokens: ev.savedTokens,
+                });
+                customMetrics?.onProject?.(ev);
+              },
+              onFallback: (ev) => {
+                emitSnapMetric("snapcompact_fallback", {
+                  mode: ev.mode, profile: ev.profile, reason: ev.reason,
+                });
+                customMetrics?.onFallback?.(ev);
+              },
+            },
+          });
+          snapshotGeneration = {
+            store, config: snap, registryOverride, render: options.snapcompact?.render, now,
+            onRender: (ev) => emitSnapMetric("snapcompact_render", ev),
+            onFallback: (ev) => emitSnapMetric("snapcompact_fallback", ev),
+          };
+          // SnapshotStore owns the cross-session daily throttle and 14-day retention.
+          store.gcSiblingSessions();
+        } catch {
+          // Snapshot setup is optional. Never retire text EC over a store failure.
+          projector = undefined;
+          snapshotGeneration = undefined;
+        }
+      }
       controller = new JobController({
+        snapshotGeneration,
         busy: rotation.busy,
         inFlightTools: () => rotation.inFlightTools,
         gate: effectiveGate,
@@ -471,8 +558,11 @@ export function createEarlyCompactionExtension(
       }
 
       current = {
+        projector,
+        contextEpoch: 0,
         controller,
         sessionManager,
+        latestCtx: context,
         config,
         cache,
         gateActive: effectiveGate.state === "active",
@@ -527,6 +617,63 @@ export function createEarlyCompactionExtension(
     if (current) rotation.reset();
     createSession(ctx);
   });
+
+  pi.on("context", (event, ctx) => {
+    const session = current;
+    const projector = session?.projector;
+    if (!session || !projector || session.sessionManager !== ctx.sessionManager || event.source === "projection" ||
+        process.env.PIOMO_EARLY_COMPACTION === "0") return;
+    try {
+      if (!ctx.getCompactionSettings().enabled) return;
+      const blockImages = ctx.getImageSettings().blockImages;
+      if (event.messages.some(m => m.role === "compactionSummary")) {
+        return projector.onContext(event, { model: ctx.model, blockImages });
+      }
+      const projectWithBranch = (branch: readonly SessionEntry[] | undefined) => {
+        if (!Array.isArray(branch)) return undefined;
+        const latest = getLatestCompactionEntry([...branch]);
+        if (!latest || !isRecord(latest.details) || !("snapcompact" in latest.details)) return undefined;
+        return projector.onContext(event, {
+          model: ctx.model,
+          blockImages: ctx.getImageSettings().blockImages,
+          activeCompaction: {
+            summary: latest.summary,
+            tokensBefore: latest.tokensBefore,
+            firstKeptEntryId: latest.firstKeptEntryId,
+            details: latest.details,
+            timestamp: Date.parse(latest.timestamp) || 0,
+          },
+        });
+      };
+      const epochBefore = session.contextEpoch;
+      const modelBefore = ctx.model;
+      const branchRead = ctx.sessionManager.getBranch() as readonly SessionEntry[] | Promise<readonly SessionEntry[]>;
+      if (Array.isArray(branchRead)) return projectWithBranch(branchRead);
+      if (branchRead && typeof (branchRead as PromiseLike<unknown>).then === "function") {
+        return (branchRead as Promise<readonly SessionEntry[]>).then(
+          (branch) => {
+            try {
+              if (current !== session || current.projector !== projector ||
+                  current.sessionManager !== ctx.sessionManager ||
+                  session.contextEpoch !== epochBefore ||
+                  ctx.model !== modelBefore ||
+                  !ctx.getCompactionSettings().enabled) {
+                return undefined;
+              }
+              return projectWithBranch(branch);
+            } catch {
+              return undefined;
+            }
+          },
+          () => undefined,
+        );
+      }
+      return undefined;
+    } catch {
+      // An unavailable host image policy must fail closed to canonical text.
+      return undefined;
+    }
+  }, { mutatesMessages: false });
 
   pi.on("tool_execution_start", event => { rotation.tools.add(event.toolCallId); });
   pi.on("tool_execution_end", (event, ctx) => {
@@ -629,15 +776,24 @@ export function createEarlyCompactionExtension(
   });
 
   pi.on("session_compact", (event, ctx) => {
+    if (current) current.contextEpoch += 1;
+    current?.projector?.invalidate();
     current?.controller.sessionCompact(jobContext(ctx), event);
   });
 
   pi.on("session_tree", (_event, ctx) => {
+    if (current) current.contextEpoch += 1;
+    current?.projector?.invalidate();
     rotation.tools.clear();
     current?.controller.sessionTree(jobContext(ctx));
   });
 
   pi.on("model_select", (_event, ctx) => {
+    if (current && current.sessionManager === ctx.sessionManager) {
+      current.latestCtx = jobContext(ctx);
+      current.contextEpoch += 1;
+    }
+    current?.projector?.invalidate();
     current?.controller.modelSelect(jobContext(ctx));
   });
 

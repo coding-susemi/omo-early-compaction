@@ -32,6 +32,8 @@ import {
   type CacheRequestLike,
 } from "./cache-state";
 import { summaryTokens } from "./constants";
+import { resolveInheritedTaskIntent } from "./builtin-port/task-intent";
+import { knownSnapCompactProfile, trySnapshot, type SnapshotGeneration } from "./snapcompact/generation";
 import {
   countNotesBlocks,
   generateCompaction,
@@ -39,6 +41,7 @@ import {
   type EarlyCompactionDetails,
   type GenerateContext,
   type GenerateDiagnostics,
+  type GenerateInput,
   type GenerateOutcome,
 } from "./generate";
 import type { GateResult } from "./gate";
@@ -232,6 +235,7 @@ export interface JobSnapshot {
 }
 
 export interface JobControllerOptions {
+  readonly snapshotGeneration?: SnapshotGeneration;
   readonly busy?: () => boolean;
   readonly inFlightTools?: () => ReadonlySet<string>;
   gate: GateResult;
@@ -249,6 +253,7 @@ export interface JobControllerOptions {
 }
 
 interface JobRecord {
+  readonly inheritedTaskIntent?: string;
   id: string;
   kind: JobKind;
   startedAt: number;
@@ -260,6 +265,7 @@ interface JobRecord {
   controller: AbortController;
   concise?: boolean;
   result?: CompactionResult<EarlyCompactionDetails>;
+  pendingSnapshotMetric?: (() => void) | undefined;
 }
 
 interface PendingStart {
@@ -497,6 +503,7 @@ export class JobController {
   readonly #timers: JobTimers;
   readonly #prepare: PrepareFn;
   readonly #generate: GenerateFn;
+  readonly #snapshotGeneration?: SnapshotGeneration;
   readonly #idleIntervalMs: number;
 
   #ctx: JobContext | undefined;
@@ -568,6 +575,7 @@ export class JobController {
     this.#timers = options.timers ?? SYSTEM_TIMERS;
     this.#prepare = options.prepare ?? prepareSource;
     this.#generate = options.generate ?? generateCompaction;
+    this.#snapshotGeneration = options.snapshotGeneration;
     this.#idleIntervalMs = options.idleIntervalMs ?? 30_000;
   }
 
@@ -1063,6 +1071,8 @@ export class JobController {
       : source.tokensBefore;
 
     const job: JobRecord = {
+      ...(this.#snapshotGeneration?.config.mode === "snapcompact"
+        ? { inheritedTaskIntent: resolveInheritedTaskIntent(branch) } : {}),
       id: `ec-${this.#now().toString(36)}-${++this.#jobSeq}`,
       kind,
       startedAt: this.#now(),
@@ -1132,9 +1142,11 @@ export class JobController {
       }
     }
     let outcome: GenerateOutcome;
+    let flushSnapshotMetric: (() => void) | undefined;
     try {
-      outcome = await this.#generate({
-        ctx: this.#ctx as GenerateContext,
+      if (!this.#ctx || !this.#isLive(token) || this.#job !== job) return;
+      const input: GenerateInput = {
+        ctx: this.#ctx,
         kind: job.kind,
         source: job.source,
         jobId: job.id,
@@ -1148,41 +1160,133 @@ export class JobController {
         cacheState: genCacheState,
         ...(previousCompactionDetails ? { previousCompactionDetails } : {}),
         signal: job.controller.signal,
-      });
+      };
+      const snapshots = this.#snapshotGeneration;
+      if (!snapshots) {
+        outcome = await this.#generate(input);
+      } else {
+        const isCurrent = () => this.#isLive(token) && this.#job === job &&
+          this.#phase === "GENERATING" && !job.controller.signal.aborted;
+        switch (snapshots.config.mode) {
+          case "snapcompact": {
+            const attempt = await trySnapshot(snapshots, { ...input, inheritedTaskIntent: job.inheritedTaskIntent }, { isCurrent });
+            if (!isCurrent()) return;
+            switch (attempt.status) {
+              case "sealed":
+                flushSnapshotMetric = attempt.flushMetric;
+                outcome = attempt.outcome;
+                break;
+              case "fallback":
+                flushSnapshotMetric = attempt.flushMetric;
+                outcome = await this.#generate(input);
+                break;
+              case "cancelled":
+                return;
+              default:
+                attempt satisfies never;
+                return;
+            }
+            break;
+          }
+          case "hybrid": {
+            const text = await this.#generate(input);
+            if (!isCurrent()) return;
+            if (text.status === "ok") {
+              const attempt = await trySnapshot(snapshots, input, { isCurrent, text });
+              if (!isCurrent()) return;
+              switch (attempt.status) {
+                case "sealed":
+                  flushSnapshotMetric = attempt.flushMetric;
+                  outcome = attempt.outcome;
+                  break;
+                case "fallback":
+                  flushSnapshotMetric = attempt.flushMetric;
+                  outcome = text;
+                  break;
+                case "cancelled":
+                  return;
+                default:
+                  attempt satisfies never;
+                  return;
+              }
+            } else {
+              outcome = text;
+            }
+            break;
+          }
+          case "text": outcome = await this.#generate(input); break;
+          default: snapshots.config.mode satisfies never; return;
+        }
+      }
     } catch {
       outcome = { status: "failed", reason: "error" };
     }
 
-    if (!this.#isLive(token) || this.#job !== job || this.#phase !== "GENERATING") {
+    if (!this.#isLive(token) || this.#job !== job || this.#phase !== "GENERATING" || job.controller.signal.aborted) {
       return;
     }
 
     const ms = Math.max(0, this.#now() - job.startedAt);
 
-    if (outcome.status === "ok") {
+    if (outcome.status === "ok" || (flushSnapshotMetric !== undefined && outcome.status !== "aborted")) {
       const ctx = this.#ctx;
       if (!ctx) return;
       let branch: readonly SessionEntry[];
+      let revision: number | undefined;
       try {
         const read = ctx.sessionManager.getBranch();
-        branch = "then" in read ? await read : read;
+        if ("then" in read) {
+          try {
+            revision = ctx.getMessageRevision();
+          } catch (error) {
+            void read.catch(() => undefined);
+            throw error;
+          }
+          branch = await read;
+        } else {
+          branch = read;
+        }
       } catch {
-        if (this.#isLive(token) && this.#job === job && this.#branchContext(ctx)) {
+        if (this.#isLive(token) && this.#job === job && this.#phase === "GENERATING" && this.#branchContext(ctx)) {
           this.#discard("stale");
           this.#recordInternalError("generation");
         }
         return;
       }
-      if (!this.#isLive(token) || this.#job !== job || !this.#branchContext(ctx)) return;
-      const mutation = this.#mutationCheck(job, branch);
-      if (!mutation.ok && !mutation.transient) {
-        this.#discard(mutation.reason);
+      const current = this.#branchContext(ctx);
+      if (!this.#isLive(token) || this.#job !== job || this.#phase !== "GENERATING" ||
+          job.controller.signal.aborted || !current) {
         return;
       }
-      if (outcome.result.firstKeptEntryId !== job.anchor.firstKeptEntryId) {
+      if (outcome.status === "ok" && outcome.result.firstKeptEntryId !== job.anchor.firstKeptEntryId) {
         this.#discard("stale");
         return;
       }
+      let revisionMatched = revision === undefined;
+      if (!revisionMatched) {
+        try {
+          revisionMatched = current.getMessageRevision() === revision;
+        } catch {
+          revisionMatched = false;
+        }
+      }
+      if (revisionMatched) {
+        const mutation = this.#mutationCheck(job, branch);
+        if (!mutation.ok && !mutation.transient) {
+          this.#discard(mutation.reason);
+          return;
+        }
+        if (mutation.ok) {
+          flushSnapshotMetric?.();
+        } else if (outcome.status === "ok" && flushSnapshotMetric) {
+          job.pendingSnapshotMetric = flushSnapshotMetric;
+        }
+      } else if (outcome.status === "ok" && flushSnapshotMetric) {
+        job.pendingSnapshotMetric = flushSnapshotMetric;
+      }
+    }
+
+    if (outcome.status === "ok") {
       job.result = outcome.result;
       this.#phase = "READY";
       const after = outcome.result.estimatedTokensAfter ?? outcome.result.tokensBefore;
@@ -1396,6 +1500,12 @@ export class JobController {
       return undefined;
     }
 
+    const pendingMetric = job.pendingSnapshotMetric;
+    if (pendingMetric) {
+      job.pendingSnapshotMetric = undefined;
+      pendingMetric();
+    }
+
     const usage = this.#observeUsage({ branch });
     if (!usage || usage.tokens === null || usage.window <= 0) return undefined;
 
@@ -1441,7 +1551,7 @@ export class JobController {
         };
       }
     }
-    const effectiveResult = effectiveJob.result!;
+    let effectiveResult = effectiveJob.result!;
 
     const appended = Math.max(0, usage.tokens - job.baselineTokens);
     const allowance = Math.max(
@@ -1518,6 +1628,22 @@ export class JobController {
       }
     }
 
+    // Only the final canonical text can own a seal or a structural yield.
+    // Reconcile late patches before benefit routing, without changing READY.
+    let snapcompactDroppedForPatch = false;
+    const final = effectiveJob.result;
+    if (final?.details?.snapcompact &&
+        final.details.snapcompact.summarySha256 !== createHash("sha256").update(final.summary).digest("hex")) {
+      const { snapcompact, ...details } = final.details;
+      if (details.structuralYield && final.estimatedTokensAfter !== undefined && final.tokensBefore > 0) {
+        const savedTokens = Math.max(0, final.tokensBefore - final.estimatedTokensAfter);
+        details.structuralYield = { savedTokens, savingsRatio: savedTokens / final.tokensBefore };
+      }
+      effectiveResult = { ...final, details };
+      effectiveJob = { ...effectiveJob, result: effectiveResult };
+      snapcompactDroppedForPatch = true;
+    }
+
     let cacheState: CacheState = "unknown";
     try {
       cacheState = this.#cache.state(ctx.model, {
@@ -1585,14 +1711,34 @@ export class JobController {
     if (site === "timer" && route === "boundary") return undefined;
 
     this.#cancelWarmWakeTimer();
-    return this.#performApply(effectiveJob, route, site);
+    const snapcompactTrajectoryFallback =
+      snapcompactDroppedForPatch &&
+      this.#snapshotGeneration &&
+      this.#snapshotGeneration.config.mode !== "text"
+        ? {
+            mode: this.#snapshotGeneration.config.mode,
+            profile: knownSnapCompactProfile(ctx.model, this.#snapshotGeneration.config.fontPreset),
+          }
+        : undefined;
+    return this.#performApply(effectiveJob, {
+      route,
+      site,
+      ...(snapcompactTrajectoryFallback ? { snapcompactTrajectoryFallback } : {}),
+    });
   }
 
   async #performApply(
     job: JobRecord,
-    route: Exclude<ApplyRoute, "none">,
-    site: ApplySite,
+    apply: {
+      readonly route: Exclude<ApplyRoute, "none">;
+      readonly site: ApplySite;
+      readonly snapcompactTrajectoryFallback?: {
+        readonly mode: Exclude<SnapshotGeneration["config"]["mode"], "text">;
+        readonly profile: string;
+      };
+    },
   ): Promise<void> {
+    const { route, site, snapcompactTrajectoryFallback } = apply;
     const ctx = this.#ctx;
     if (!ctx || !job.result) return;
     const isCurrentJob = () => this.#job !== undefined && this.#job.id === job.id;
@@ -1648,6 +1794,12 @@ export class JobController {
     if (this.#retired || !isCurrentJob() || this.#phase !== "APPLYING") return;
 
     if (result?.applied === true && result.reason === "ok") {
+      if (snapcompactTrajectoryFallback) {
+        this.#emit("snapcompact_fallback", {
+          ...snapcompactTrajectoryFallback,
+          reason: "trajectory-patch",
+        });
+      }
       this.#emitApply(job, route, site, "ok");
       const after = job.result.estimatedTokensAfter ?? job.result.tokensBefore;
       this.#safeSurface(() =>
@@ -1756,16 +1908,21 @@ export class JobController {
       });
     }
 
+    const snapshotCancelled = this.#snapshotGeneration && this.#phase === "GENERATING" &&
+      (reason === "model-select" || reason === "session-tree" || reason === "session-before-compact" ||
+        reason === "builtin-compact" || reason === "session-shutdown");
     this.#emit("discard", { jobId: job.id, reason });
+    job.pendingSnapshotMetric = undefined;
     this.#job = undefined;
     this.#phase = "EMPTY";
     this.#surfaceIdle();
 
-    if (options.accountFailure !== false) this.#noteFailure();
+    if (options.accountFailure !== false && !snapshotCancelled) this.#noteFailure();
   }
 
   #clearJob(job: JobRecord, failure?: SurfaceFailureReason): void {
     if (this.#job !== job) return;
+    job.pendingSnapshotMetric = undefined;
     this.#job = undefined;
     this.#phase = "EMPTY";
     if (failure === undefined) {
